@@ -1,0 +1,96 @@
+--- a/tick.py
++++ b/tick.py
+@@ -321,15 +321,24 @@
+     # 相对增量在「同一 prepared 被重放」时会累加，绝对值不会。
+     state["rounds"] = prepared["state_patch"]["rounds"]
+     state["consecutive_rejects"] = n
+     # 失败：异常上抛，PAUSED 未写、pending 保留。
+-    # 下一轮恢复分支重跑本函数，reject 幂等、计数重算幂等，最终补写 PAUSED。
++    # 下一轮会进 PENDING_VALID_MIN 恢复分支（state 未写、pending 在），
++    # 由恢复分支补记 reject 并落 state；但恢复分支**不会**补写 PAUSED，
++    # 它走的是「中止未提交轮次」那条路径，与本次拒绝原因不同。
+     atomic_json(p["state"], state)
+ 
+     # ---- 步骤 4：state 落地之后才写 PAUSED ----
+     # 此时「PAUSED 存在」已蕴含「reject 与 state 均已完整落盘」，
+     # 不会出现 PAUSED 堵住未完成事务的情况。
+-    # 失败：异常上抛，pending 保留；下一轮重跑会重算 n 并补写 PAUSED。
++    #
++    # 失败语义（重要，勿再写成「自动补写」）：
++    #   atomic_json 内部先 os.replace 再 ensure_dir_synced。若 replace 成功、
++    #   目录 fsync 失败，PAUSED 文件已经存在，异常上抛、pending 保留。
++    #   下一次 run_round 会在入口 `if os.path.exists(PAUSED): return
++    #   {"skipped": "PAUSED"}` 直接跳过，**不会**自动重试、也不会自动补写。
++    #   必须人工检查后手工删除 PAUSED，系统才会继续处理遗留的 pending。
++    #   这是有意的设计（PAUSED 的语义就是「停下来等人看」），不是自愈路径。
+     if n >= cfg["pause_after_consecutive_rejects"]:
+         atomic_json(os.path.join(INNER, "PAUSED"),
+                     {"since": events.now_str(), "reason": reason})
+ 
+@@ -430,8 +439,21 @@
+             commit.append_reject(p, rid, pr.get("round_seq", 0),
+                                  "中止未提交轮次：模型产出前中断")
+             n = commit.rebuild_consecutive_rejects(p)
+             st["round_seq"] = pr.get("round_seq", 0)   # 必须落盘，否则下次又从旧值 +1
++            # rounds 用 pending 里存的**绝对值**恢复，绝不 st["rounds"] += 1：
++            # 同一轮可能被恢复多次（恢复本身也可能在删 pending 前失败），
++            # 相对增量会每次都加一遍，绝对值重复赋值始终等于本轮应有的值。
++            _pend_rounds = (st_pending.outer or {}).get("rounds")
++            if isinstance(_pend_rounds, int):
++                st["rounds"] = _pend_rounds
++            else:
++                # 旧格式 pending 没有该字段：无从得知本轮绝对值。
++                # 保持 state 现值不动（不回退、不 +1），并显式告警，
++                # 让「这一轮的 rounds 可能没计入」变成可见事实而不是静默丢账。
++                print("[WARN] pending 缺少 rounds 字段，本轮 rounds 保持现值 %r；"
++                      "该轮可能未计入轮次统计" % (st.get("rounds"),),
++                      file=sys.stderr)
+             st["consecutive_rejects"] = n
+             atomic_json(p["state"], st)
+             if n >= cfg["pause_after_consecutive_rejects"]:
+                 # 裸写不保证落盘：掉电后 PAUSED 可能只存在过一瞬。
+@@ -538,11 +560,21 @@
+         "state_patch": {"round_seq": round_seq,
+                         "rounds": int(state.get("rounds", 0)) + 1},
+     }
+     commit._crash("before_pending")                 # 崩点 1：pending 还没写
+-    # 第一次落盘：只占住 rid 和 round_seq（设计：本轮 pending 在开始时分配并持久化）
++    # 第一次落盘：占住 rid / round_seq，并持久化本轮应有的**绝对** rounds。
++    #
++    # rounds 必须写在这里，不能只留在 prepared.state_patch 里：最小版 pending
++    # 不含 state_patch，一旦拒绝收尾在 state 落盘前失败，重启会进 PENDING_VALID_MIN
++    # 恢复分支，那条分支只能拿到最小版 pending —— 没有本轮 rounds 的绝对值，
++    # 恢复时就只能靠「现有 state.rounds + 1」猜，同一轮被恢复两次就多记一次。
++    #
++    # 放在顶层而不是 prepared 内：read_pending_strict 用
++    # `keys == PENDING_MIN_KEYS` 严格相等判最小版，往 prepared 加键会直接
++    # 掉进 UNKNOWN_STRUCTURE 硬停。
+     atomic_json(os.path.join(INNER, "pending.json"),
+                 {"rid": rid, "round_seq": round_seq,
++                 "rounds": prepared["state_patch"]["rounds"],
+                  "prepared": {"rid": rid, "round_seq": round_seq, "events": []},
+                  "done": []})
+     commit._crash("after_pending_before_events")    # 崩点 2：pending 写了、events 还没写
+ 
+
+--- a/tests/test_bplus.py
++++ b/tests/test_bplus.py
+@@ -3345,13 +3345,16 @@
+         # 5+6. pending 内容必须是本次 atomic_json 已 replace 的**最小版**，
+         #     不是「初始版或新版任选」，也不是模型之后的完整版。
+         self.assertTrue(os.path.exists(self.p["pending"]))
+         data = json.loads(self._read(self.p["pending"]).decode("utf-8"))
+-        self.assertEqual(set(data.keys()), {"rid", "round_seq", "prepared", "done"},
+-                         "顶层键必须正好是这次写下的四个")
++        self.assertEqual(set(data.keys()),
++                         {"rid", "round_seq", "rounds", "prepared", "done"},
++                         "顶层键必须正好是这次写下的五个（rounds 为 P-1 新增）")
+         self.assertIsInstance(data["rid"], str)
+         self.assertTrue(data["rid"], "rid 不能为空")
+         self.assertEqual(data["round_seq"], 1, "state.round_seq=0 → 本轮为 1")
++        self.assertEqual(data["rounds"], 1,
++                         "最小版必须持久化本轮绝对 rounds（state.rounds=0 → 1）")
+         self.assertEqual(data["done"], [], "首次落盘 done 必须是空列表")
+ 
+         prep = data["prepared"]
+         self.assertEqual(set(prep.keys()), {"rid", "round_seq", "events"},
