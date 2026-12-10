@@ -1,0 +1,37 @@
+--- a/tests/test_rounds_recovery.py
++++ b/tests/test_rounds_recovery.py
+@@ -436,10 +436,11 @@
+                          "rejects 不得重复记账")
+         self.assertFalse(os.path.exists(self._pending_path()),
+                          "第二次恢复后 pending 应按预期处理掉")
+ 
+-    def test_third_replay_still_stable(self):
+-        """再放回同一份 pending 重放一次，仍然稳定在 2。"""
++    def test_new_pending_same_rounds_absolute_stays_stable(self):
++        """新构造一份 pending（不是重放原文件），rounds 用同一个绝对值 2，
++        处理完后 state.rounds 仍是 2 —— 验证的是「绝对值语义」而非「同一份文件重放」。"""
+         self._make_crashed_state()
+ 
+         with self._fail_pending_remove():
+             with self.assertRaises(OSError):
+@@ -447,18 +448,18 @@
+ 
+         self._run(lambda *a, **k: None)
+         self.assertEqual(self._state()["rounds"], 2)
+ 
+-        # 再放回一份同样 rounds=2 的最小版 pending
++        # 手工写一份**新的**最小版 pending（新 rid），rounds 仍取绝对值 2
+         with open(self._pending_path(), "w", encoding="utf-8") as f:
+             json.dump({"rid": "r-replay2", "round_seq": 2, "rounds": 2,
+                        "prepared": {"rid": "r-replay2", "round_seq": 2,
+                                     "events": []},
+                        "done": []}, f)
+ 
+         self._run(lambda *a, **k: None)
+         self.assertEqual(self._state()["rounds"], 2,
+-                         "重放同一轮绝对值始终是 2")
++                         "新 pending 用相同 rounds 绝对值，state.rounds 不得累加")
+         self.assertEqual(self._state()["round_seq"], 2)
+ 
+ 
+ if __name__ == "__main__":
