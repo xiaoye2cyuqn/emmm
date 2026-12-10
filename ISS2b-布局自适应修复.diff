@@ -1,0 +1,87 @@
+--- .bak/1210-1619-layoutfix/executor.py	2026-12-10 16:19:03.135313932 +0800
++++ tools/iss2b-executor/executor.py	2026-12-10 16:19:03.203313932 +0800
+@@ -57,28 +57,67 @@
+ # ROOT 继续跑。
+ 
+ _SELF = os.path.abspath(__file__)
+-ROOT = os.path.abspath(os.path.join(os.path.dirname(_SELF), "..", ".."))
+ 
+ # 判定 ROOT 正确的锚点：这些必须都在 ROOT 下
+ ROOT_ANCHORS = ["tick.py", "commit.py", "events.py", "config.json", "docs"]
+ 
++# 支持的两种部署布局（相对 ROOT 的 executor.py 路径）
++#   1. 仓库根布局：<ROOT>/executor.py          （GitHub 扁平副本）
++#   2. 子目录布局：<ROOT>/tools/iss2b-executor/executor.py （本地开发）
++EXEC_LAYOUTS = (
++    ("executor.py",),
++    ("tools", "iss2b-executor", "executor.py"),
++)
++
++
++def _find_root(start_dir=None):
++    """从 start_dir 起向上逐级搜索，返回第一个含全部 ROOT_ANCHORS 的目录。
++
++    不再用「上溯固定层级」的写法：那假设 executor.py 一定在两层深处，
++    GitHub 扁平布局（executor.py 在仓库根）会因此算错。
++    找不到时返回 None。
++    """
++    cur = os.path.abspath(start_dir or os.path.dirname(_SELF))
++    while True:
++        if all(os.path.exists(os.path.join(cur, a)) for a in ROOT_ANCHORS):
++            return cur
++        parent = os.path.dirname(cur)
++        if parent == cur:
++            return None
++        cur = parent
++
++
++ROOT = _find_root() or os.path.abspath(os.path.join(os.path.dirname(_SELF), "..", ".."))
++
++
++def _detect_layout():
++    """返回 _SELF 在 ROOT 下的相对路径元组；不匹配任何已知布局时返回 None。"""
++    self_real = os.path.realpath(_SELF)
++    for parts in EXEC_LAYOUTS:
++        if os.path.realpath(os.path.join(ROOT, *parts)) == self_real:
++            return parts
++    return None
++
+ 
+ def _verify_root():
+     """校验 ROOT 定位。返回 (ok, detail)。
+ 
+-    两道检查：
++    三道检查：
+       1. ROOT_ANCHORS 全部存在
+-      2. 自指校验：ROOT/tools/iss2b-executor/executor.py 必须就是 _SELF
+-         —— 防止 executor.py 被复制或移动到别处时 ROOT 静默算错
++      2. 自指校验：ROOT 下按**任一已知布局**能找到的 executor.py 必须就是 _SELF
++         —— 支持仓库根布局与 tools/iss2b-executor 布局
++      3. 布局必须可识别（未知布局视为失败，不猜测）
+     """
+     missing = [a for a in ROOT_ANCHORS if not os.path.exists(os.path.join(ROOT, a))]
+     if missing:
+         return False, "ROOT=%s 缺少锚点：%s" % (ROOT, ", ".join(missing))
+-    expect_self = os.path.join(ROOT, "tools", "iss2b-executor", "executor.py")
+-    if os.path.realpath(expect_self) != os.path.realpath(_SELF):
+-        return False, ("ROOT=%s 自指校验失败：期望 %s，实际 %s"
+-                       % (ROOT, expect_self, _SELF))
+-    return True, "ROOT=%s（锚点全部存在，自指校验通过）" % ROOT
++    layout = _detect_layout()
++    if layout is None:
++        tried = " | ".join("/".join(p) for p in EXEC_LAYOUTS)
++        return False, ("ROOT=%s 自指校验失败：%s 不属于任何已知布局（已试 %s）"
++                       % (ROOT, _SELF, tried))
++    return True, ("ROOT=%s（锚点全部存在，自指校验通过，布局=%s）"
++                  % (ROOT, "/".join(layout)))
+ 
+ 
+ def _verify_paths():
+@@ -798,6 +837,7 @@
+ #       difflib.SequenceMatcher opcodes 反推，重放已验证 5/5 文件 100% 一致。
+ #       它不是原始实施记录，报告里必须如实标注为「事后重建」。
+ 
++# patches.json 与 executor.py 同目录（两种布局下都成立）
+ PATCHES_PATH = os.path.join(os.path.dirname(_SELF), "patches.json")
+ 
+ 
