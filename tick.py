@@ -322,9 +322,16 @@ def _reject_round(p, rid, round_seq, prepared, state, cfg, reason, warns):
     state["rounds"] = prepared["state_patch"]["rounds"]
     state["consecutive_rejects"] = n
     # 失败：异常上抛，PAUSED 未写、pending 保留。
-    # 下一轮会进 PENDING_VALID_MIN 恢复分支（state 未写、pending 在），
-    # 由恢复分支补记 reject 并落 state；但恢复分支**不会**补写 PAUSED，
-    # 它走的是「中止未提交轮次」那条路径，与本次拒绝原因不同。
+    #
+    # 下一轮的行为要分两种情况说清楚，别混：
+    #   ① 若此前已有 PAUSED（PAUSED 在 state 之前那次失败的残留），
+    #      run_round 入口 `if os.path.exists(PAUSED): return {"skipped": ...}`
+    #      会直接跳过，**必须人工检查并删除 PAUSED** 才能继续。
+    #   ② 若尚无 PAUSED（就是本步骤 state 写失败这一路），下一轮进
+    #      PENDING_VALID_MIN 恢复分支；该分支会重新计算连续拒绝数，
+    #      **并在 n 达到阈值时写入 PAUSED**（reason 是「中止未提交轮次累计」，
+    #      与本次拒绝原因不同）。也就是说恢复分支确实会补写 PAUSED，
+    #      只是它补的是「恢复路径」的 PAUSED，不是重放本次拒绝。
     atomic_json(p["state"], state)
 
     # ---- 步骤 4：state 落地之后才写 PAUSED ----
@@ -436,6 +443,36 @@ def run_round(cfg, model_fn, crash_at=None, lock_token=None):
                       file=sys.stderr)
                 return {"stopped": "state", "reason": st_kind2,
                         "detail": st_detail2}
+            # ---- rounds 严格校验：必须在 append_reject 之前 ----
+            # 放在这里而不是后面，是因为非法 rounds 要「硬停且不产生任何副作用」；
+            # 一旦先 append_reject 再发现 rounds 非法，rejects.jsonl 就多了一条
+            # 本不该存在的记录，违反「失败路径不产生提交副作用」。
+            #
+            # 三种情形严格区分：
+            #   字段不存在 → 兼容旧格式，保持 state 原值，输出 WARN
+            #   字段存在且 type(x) is int 且 x >= 0 → 采用该绝对值
+            #   字段存在但不合法 → 硬停：保留 pending、不写 state、不删 pending
+            _outer = st_pending.outer or {}
+            if "rounds" in _outer:
+                _pend_rounds = _outer["rounds"]
+                # 用 type() is int 而不是 isinstance()：bool 是 int 的子类，
+                # isinstance(True, int) 为真，会把 True 当成 1 悄悄接受。
+                if type(_pend_rounds) is not int or _pend_rounds < 0:
+                    print("[STOP] pending.rounds 不合法", file=sys.stderr)
+                    print("  类型: %s" % type(_pend_rounds).__name__,
+                          file=sys.stderr)
+                    print("  值: %r" % (_pend_rounds,), file=sys.stderr)
+                    print("  文件: %s" % os.path.join(INNER, "pending.json"),
+                          file=sys.stderr)
+                    print("  要求: 必须是非负整数（bool / 负数 / 字符串 / "
+                          "浮点 / null 均不接受）", file=sys.stderr)
+                    print("  建议: 备份该文件后人工检查；pending 未删、"
+                          "rejects 未写、state 未改", file=sys.stderr)
+                    return {"stopped": "pending", "reason": "bad_rounds",
+                            "detail": repr(_pend_rounds)[:80]}
+            else:
+                _pend_rounds = None
+
             commit.append_reject(p, rid, pr.get("round_seq", 0),
                                  "中止未提交轮次：模型产出前中断")
             n = commit.rebuild_consecutive_rejects(p)
@@ -443,8 +480,7 @@ def run_round(cfg, model_fn, crash_at=None, lock_token=None):
             # rounds 用 pending 里存的**绝对值**恢复，绝不 st["rounds"] += 1：
             # 同一轮可能被恢复多次（恢复本身也可能在删 pending 前失败），
             # 相对增量会每次都加一遍，绝对值重复赋值始终等于本轮应有的值。
-            _pend_rounds = (st_pending.outer or {}).get("rounds")
-            if isinstance(_pend_rounds, int):
+            if _pend_rounds is not None:
                 st["rounds"] = _pend_rounds
             else:
                 # 旧格式 pending 没有该字段：无从得知本轮绝对值。

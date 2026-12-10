@@ -1,0 +1,292 @@
+--- a/tick.py
++++ b/tick.py
+@@ -321,11 +321,18 @@
+     # 相对增量在「同一 prepared 被重放」时会累加，绝对值不会。
+     state["rounds"] = prepared["state_patch"]["rounds"]
+     state["consecutive_rejects"] = n
+     # 失败：异常上抛，PAUSED 未写、pending 保留。
+-    # 下一轮会进 PENDING_VALID_MIN 恢复分支（state 未写、pending 在），
+-    # 由恢复分支补记 reject 并落 state；但恢复分支**不会**补写 PAUSED，
+-    # 它走的是「中止未提交轮次」那条路径，与本次拒绝原因不同。
++    #
++    # 下一轮的行为要分两种情况说清楚，别混：
++    #   ① 若此前已有 PAUSED（PAUSED 在 state 之前那次失败的残留），
++    #      run_round 入口 `if os.path.exists(PAUSED): return {"skipped": ...}`
++    #      会直接跳过，**必须人工检查并删除 PAUSED** 才能继续。
++    #   ② 若尚无 PAUSED（就是本步骤 state 写失败这一路），下一轮进
++    #      PENDING_VALID_MIN 恢复分支；该分支会重新计算连续拒绝数，
++    #      **并在 n 达到阈值时写入 PAUSED**（reason 是「中止未提交轮次累计」，
++    #      与本次拒绝原因不同）。也就是说恢复分支确实会补写 PAUSED，
++    #      只是它补的是「恢复路径」的 PAUSED，不是重放本次拒绝。
+     atomic_json(p["state"], state)
+ 
+     # ---- 步骤 4：state 落地之后才写 PAUSED ----
+     # 此时「PAUSED 存在」已蕴含「reject 与 state 均已完整落盘」，
+@@ -435,17 +442,46 @@
+                 print("  建议: 备份该文件后人工检查；pending 未删、rejects 未写",
+                       file=sys.stderr)
+                 return {"stopped": "state", "reason": st_kind2,
+                         "detail": st_detail2}
++            # ---- rounds 严格校验：必须在 append_reject 之前 ----
++            # 放在这里而不是后面，是因为非法 rounds 要「硬停且不产生任何副作用」；
++            # 一旦先 append_reject 再发现 rounds 非法，rejects.jsonl 就多了一条
++            # 本不该存在的记录，违反「失败路径不产生提交副作用」。
++            #
++            # 三种情形严格区分：
++            #   字段不存在 → 兼容旧格式，保持 state 原值，输出 WARN
++            #   字段存在且 type(x) is int 且 x >= 0 → 采用该绝对值
++            #   字段存在但不合法 → 硬停：保留 pending、不写 state、不删 pending
++            _outer = st_pending.outer or {}
++            if "rounds" in _outer:
++                _pend_rounds = _outer["rounds"]
++                # 用 type() is int 而不是 isinstance()：bool 是 int 的子类，
++                # isinstance(True, int) 为真，会把 True 当成 1 悄悄接受。
++                if type(_pend_rounds) is not int or _pend_rounds < 0:
++                    print("[STOP] pending.rounds 不合法", file=sys.stderr)
++                    print("  类型: %s" % type(_pend_rounds).__name__,
++                          file=sys.stderr)
++                    print("  值: %r" % (_pend_rounds,), file=sys.stderr)
++                    print("  文件: %s" % os.path.join(INNER, "pending.json"),
++                          file=sys.stderr)
++                    print("  要求: 必须是非负整数（bool / 负数 / 字符串 / "
++                          "浮点 / null 均不接受）", file=sys.stderr)
++                    print("  建议: 备份该文件后人工检查；pending 未删、"
++                          "rejects 未写、state 未改", file=sys.stderr)
++                    return {"stopped": "pending", "reason": "bad_rounds",
++                            "detail": repr(_pend_rounds)[:80]}
++            else:
++                _pend_rounds = None
++
+             commit.append_reject(p, rid, pr.get("round_seq", 0),
+                                  "中止未提交轮次：模型产出前中断")
+             n = commit.rebuild_consecutive_rejects(p)
+             st["round_seq"] = pr.get("round_seq", 0)   # 必须落盘，否则下次又从旧值 +1
+             # rounds 用 pending 里存的**绝对值**恢复，绝不 st["rounds"] += 1：
+             # 同一轮可能被恢复多次（恢复本身也可能在删 pending 前失败），
+             # 相对增量会每次都加一遍，绝对值重复赋值始终等于本轮应有的值。
+-            _pend_rounds = (st_pending.outer or {}).get("rounds")
+-            if isinstance(_pend_rounds, int):
++            if _pend_rounds is not None:
+                 st["rounds"] = _pend_rounds
+             else:
+                 # 旧格式 pending 没有该字段：无从得知本轮绝对值。
+                 # 保持 state 现值不动（不回退、不 +1），并显式告警，
+
+--- a/tests/test_reject_order.py
++++ b/tests/test_reject_order.py
+@@ -1,15 +1,25 @@
+ """_reject_round() 持久化顺序与失败恢复语义的回归测试。
+ 
+-覆盖复审指出的崩溃窗口：原顺序是
+-    append_reject → rebuild → PAUSED → state → 删 pending → 目录 fsync
+-若 PAUSED 落盘成功而 state 失败，下次启动会因 run_round 开头
+-`if os.path.exists(PAUSED): return {"skipped": "PAUSED"}` 直接退出，
+-遗留的 pending 永远得不到处理，拒绝事务卡死。
+-
+-修正后的顺序：
+-    append_reject → rebuild → state → PAUSED → 删 pending → 目录 fsync
+-「PAUSED 存在」从此蕴含「reject 与 state 均已完整落盘」。
++当前实现顺序（_reject_round）：
++    append_reject → rebuild_consecutive_rejects
++    → state.json → PAUSED（仅达阈值时）→ 删 pending → 目录 fsync
++
++顺序约束（TestOrderInvariant 静态校验）：
++    * state 必须先于 PAUSED 落盘——否则 state 写失败会留下一个「已暂停但
++      拒绝状态未落盘」的死 PAUSED，run_round 入口直接 skipped，事务卡死。
++    * PAUSED 必须先于删 pending——先清 pending 再写 PAUSED 的话，PAUSED
++      写失败时 pending 已丢、暂停标记也没写，状态无从判断。
++
++失败语义分两种，不要混为一谈：
++    (A) _reject_round 内部 PAUSED 已存在、目录 fsync 失败
++        → PAUSED 文件在位、state 已更新、pending 保留。
++        → 下一次 run_round 入口 `if os.path.exists(PAUSED): return
++          {"skipped": "PAUSED"}` 直接跳过，必须人工检查并删除 PAUSED。
++    (B) state 写入失败后重跑
++        → 进 PENDING_VALID_MIN 恢复分支；该分支会重新计算连续拒绝数，
++          并在 n 达到阈值时写入 PAUSED（reason 为「中止未提交轮次累计」）。
++          也就是说恢复分支确实会补写 PAUSED，补的是恢复路径的标记。
+ 
+ 本文件只覆盖这一处，不改动 test_bplus.py 或 test_blocker_fix.py。
+ """
+ 
+
+--- a/tests/test_rounds_recovery.py
++++ b/tests/test_rounds_recovery.py
+@@ -289,6 +289,177 @@
+                          "恢复不得把 rounds 再加一次")
+         self.assertFalse(os.path.exists(self._pending_path()))
+ 
+ 
++class TestRoundsStrictValidation(_Base):
++    """rounds 字段存在但不合法 → 硬停，且不产生任何副作用。"""
++
++    def _seed_min_pending(self, rounds_value, round_seq=2):
++        """造一份最小版 pending，rounds 用给定值（含非法值）。"""
++        obj = {"rid": "r-bad", "round_seq": round_seq,
++               "prepared": {"rid": "r-bad", "round_seq": round_seq,
++                            "events": []},
++               "done": []}
++        obj["rounds"] = rounds_value
++        with open(self._pending_path(), "w", encoding="utf-8") as f:
++            json.dump(obj, f)
++
++    def _seed_state(self, rounds=1, round_seq=1):
++        with open(self.p["state"], "w", encoding="utf-8") as f:
++            json.dump({"round_seq": round_seq, "rounds": rounds,
++                       "consecutive_rejects": 0}, f)
++
++    def _assert_hard_stop(self, rounds_value, label):
++        self._seed_state(rounds=1, round_seq=1)
++        self._seed_min_pending(rounds_value, round_seq=2)
++
++        state_before = self._state()
++        rejects_before = len(self._rejects())
++        pending_before = self._pending()
++
++        r = self._run(lambda *a, **k: None)
++
++        # 硬停：返回 stopped=pending，reason 指明 rounds 非法
++        self.assertEqual(r.get("stopped"), "pending", label)
++        self.assertEqual(r.get("reason"), "bad_rounds", label)
++
++        # 副作用为零：state 未改、rejects 未写、pending 原样保留
++        self.assertEqual(self._state(), state_before,
++                         "%s: state 不得被改动" % label)
++        self.assertEqual(len(self._rejects()), rejects_before,
++                         "%s: rejects 不得新增（校验必须在 append_reject 之前）" % label)
++        self.assertEqual(self._pending(), pending_before,
++                         "%s: pending 必须原样保留" % label)
++
++    def test_bool_true_is_rejected(self):
++        # isinstance(True, int) 为真，必须用 type() is int 才拦得住
++        self._assert_hard_stop(True, "rounds=True")
++
++    def test_bool_false_is_rejected(self):
++        self._assert_hard_stop(False, "rounds=False")
++
++    def test_negative_is_rejected(self):
++        self._assert_hard_stop(-1, "rounds=-1")
++
++    def test_string_is_rejected(self):
++        self._assert_hard_stop("2", "rounds='2'")
++
++    def test_float_is_rejected(self):
++        self._assert_hard_stop(2.0, "rounds=2.0")
++
++    def test_null_is_rejected(self):
++        # 字段存在但为 null：不能当成「旧格式缺字段」放行
++        self._assert_hard_stop(None, "rounds=None")
++
++    def test_zero_is_accepted(self):
++        """0 是合法非负整数，不该被硬停。"""
++        self._seed_state(rounds=0, round_seq=0)
++        self._seed_min_pending(0, round_seq=1)
++        r = self._run(lambda *a, **k: None)
++        self.assertIn("aborted_before_model", r)
++        self.assertEqual(self._state()["rounds"], 0)
++        self.assertFalse(os.path.exists(self._pending_path()))
++
++
++class TestRealRecoveryInterruption(_Base):
++    """真实崩溃注入：恢复分支写完 state，但在删 pending 前失败。"""
++
++    def _make_crashed_state(self):
++        """制造「reject 已写、state 未写、pending 在」的故障态。"""
++        self._illegal()                       # 第 1 轮正常完成
++        self.assertEqual(self._state()["rounds"], 1)
++
++        real = self.tick.atomic_json
++        state_path = os.path.abspath(self.p["state"])
++
++        def boom(path, obj):
++            if os.path.abspath(path) == state_path:
++                raise OSError(5, "simulated EIO on state.json")
++            return real(path, obj)
++
++        with mock.patch.object(self.tick, "atomic_json", side_effect=boom):
++            with self.assertRaises(OSError):
++                self._illegal()
++
++        self.assertEqual(self._state()["rounds"], 1)
++        self.assertTrue(os.path.exists(self._pending_path()))
++        self.assertEqual(self._pending()["rounds"], 2)
++        self.assertEqual(len(self._rejects()), 2)
++
++    def _fail_pending_remove(self):
++        real = os.remove
++        pending = os.path.abspath(self._pending_path())
++
++        def boom(path, *a, **kw):
++            if os.path.abspath(path) == pending:
++                raise OSError(5, "simulated EIO on remove(pending)")
++            return real(path, *a, **kw)
++
++        return mock.patch("os.remove", side_effect=boom)
++
++    def test_state_written_then_remove_failed(self):
++        """第一次恢复：state 写成功、删 pending 失败。"""
++        self._make_crashed_state()
++        rejects_before = len(self._rejects())
++
++        with self._fail_pending_remove():
++            with self.assertRaises(OSError):
++                self._run(lambda *a, **k: None)
++
++        # state 已按绝对值恢复成 2
++        st = self._state()
++        self.assertEqual(st["rounds"], 2)
++        self.assertEqual(st["round_seq"], 2)
++        # pending 仍在（删除失败）
++        self.assertTrue(os.path.exists(self._pending_path()))
++        # reject 没有重复
++        self.assertEqual(len(self._rejects()), rejects_before)
++
++    def test_second_recovery_does_not_bump_rounds(self):
++        """第二次恢复同一份 pending：rounds 不能从 2 变成 3。"""
++        self._make_crashed_state()
++        rejects_before = len(self._rejects())
++
++        with self._fail_pending_remove():
++            with self.assertRaises(OSError):
++                self._run(lambda *a, **k: None)
++
++        self.assertEqual(self._state()["rounds"], 2)
++
++        # 第二次恢复（不再注入故障）
++        r = self._run(lambda *a, **k: None)
++        self.assertIn("aborted_before_model", r)
++
++        st = self._state()
++        self.assertEqual(st["rounds"], 2, "重复恢复不得把 rounds 从 2 加到 3")
++        self.assertEqual(st["round_seq"], 2, "round_seq 不得错误变化")
++        self.assertEqual(len(self._rejects()), rejects_before,
++                         "rejects 不得重复记账")
++        self.assertFalse(os.path.exists(self._pending_path()),
++                         "第二次恢复后 pending 应按预期处理掉")
++
++    def test_third_replay_still_stable(self):
++        """再放回同一份 pending 重放一次，仍然稳定在 2。"""
++        self._make_crashed_state()
++
++        with self._fail_pending_remove():
++            with self.assertRaises(OSError):
++                self._run(lambda *a, **k: None)
++
++        self._run(lambda *a, **k: None)
++        self.assertEqual(self._state()["rounds"], 2)
++
++        # 再放回一份同样 rounds=2 的最小版 pending
++        with open(self._pending_path(), "w", encoding="utf-8") as f:
++            json.dump({"rid": "r-replay2", "round_seq": 2, "rounds": 2,
++                       "prepared": {"rid": "r-replay2", "round_seq": 2,
++                                    "events": []},
++                       "done": []}, f)
++
++        self._run(lambda *a, **k: None)
++        self.assertEqual(self._state()["rounds"], 2,
++                         "重放同一轮绝对值始终是 2")
++        self.assertEqual(self._state()["round_seq"], 2)
++
++
+ if __name__ == "__main__":
+     unittest.main()
