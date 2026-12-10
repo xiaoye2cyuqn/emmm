@@ -3,6 +3,7 @@
   "kind": "POST_HOC_RECONSTRUCTION",
   "warning": "事后重建，非原始实施记录。由 .bak/1210-0222-P1 与当前源码 difflib opcodes 反推；重放已验证 5/5 文件 100% 一致。",
   "baseline_dir": ".bak/1210-0222-P1",
+  "context_lines": 2,
   "total_blocks": 42,
   "logical_items": [
    "C1",
@@ -29,6 +30,14 @@
    "op": "insert",
    "anchor": "\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "\n",
+    "\n"
+   ],
+   "ctx_after": [
+    "def verify_record(rec):\n",
+    "    \"\"\"单条事件的硬性字段检查，返回错误字符串或 None。\"\"\"\n"
+   ],
    "base_start": 166,
    "base_end": 166,
    "base_text": "",
@@ -41,6 +50,14 @@
    "op": "insert",
    "anchor": "INTEGRITY_CONTINUABLE = (INTEGRITY_ABSENT, INTEGRITY_OK, INTEGRITY_TAIL_TRUNCATED)\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "\n",
+    "INTEGRITY_CONTINUABLE = (INTEGRITY_ABSENT, INTEGRITY_OK, INTEGRITY_TAIL_TRUNCATED)\n"
+   ],
+   "ctx_after": [
+    "\n",
+    "\n"
+   ],
    "base_start": 191,
    "base_end": 191,
    "base_text": "",
@@ -53,6 +70,14 @@
    "op": "insert",
    "anchor": "\"\"\"\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "重启后重放 prepared，不调模型、不重分配 eid。\n",
+    "\"\"\"\n"
+   ],
+   "ctx_after": [
+    "import hashlib\n",
+    "import json\n"
+   ],
    "base_start": 18,
    "base_end": 18,
    "base_text": "",
@@ -65,6 +90,14 @@
    "op": "insert",
    "anchor": "import sys\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "import os\n",
+    "import sys\n"
+   ],
+   "ctx_after": [
+    "\n",
+    "import events\n"
+   ],
    "base_start": 22,
    "base_end": 22,
    "base_text": "",
@@ -77,6 +110,14 @@
    "op": "insert",
    "anchor": "import replay\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "import events\n",
+    "import replay\n"
+   ],
+   "ctx_after": [
+    "\n",
+    "STATE_STEPS = [\"events\", \"probe\", \"self\", \"log\", \"attempt\", \"state\"]\n"
+   ],
    "base_start": 25,
    "base_end": 25,
    "base_text": "",
@@ -89,6 +130,14 @@
    "op": "insert",
    "anchor": "    \"\"\"\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "    不能因为「没有新写入」就跳过，否则目录项永远得不到确认。\n",
+    "    \"\"\"\n"
+   ],
+   "ctx_after": [
+    "    existing = set()\n",
+    "    if os.path.exists(paths[\"events\"]):\n"
+   ],
    "base_start": 438,
    "base_end": 438,
    "base_text": "",
@@ -101,6 +150,14 @@
    "op": "replace",
    "anchor": "def step_attempt(paths, prepared):\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "\n",
+    "def step_attempt(paths, prepared):\n"
+   ],
+   "ctx_after": [
+    "    _crash(\"before_attempt\")\n",
+    "    rid = prepared[\"rid\"]\n"
+   ],
    "base_start": 532,
    "base_end": 533,
    "base_text": "    \"\"\"补 attempt 事件。rid 已有 attempt 就跳过。\"\"\"\n",
@@ -113,6 +170,14 @@
    "op": "insert",
    "anchor": "    rid = prepared[\"rid\"]\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "    _crash(\"before_attempt\")\n",
+    "    rid = prepared[\"rid\"]\n"
+   ],
+   "ctx_after": [
+    "    if os.path.exists(paths[\"events\"]):\n",
+    "        # 只查是否已有 attempt，不需要修复；repair=False 避免误截断\n"
+   ],
    "base_start": 535,
    "base_end": 535,
    "base_text": "",
@@ -125,6 +190,14 @@
    "op": "replace",
    "anchor": "    if os.path.exists(paths[\"events\"]):\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "    rid = prepared[\"rid\"]\n",
+    "    if os.path.exists(paths[\"events\"]):\n"
+   ],
+   "ctx_after": [
+    "        recs, _ = events.read_records(paths[\"events\"], repair=False)\n",
+    "        for r in recs:\n"
+   ],
    "base_start": 536,
    "base_end": 537,
    "base_text": "        # 只查是否已有 attempt，不需要修复；repair=False 避免误截断\n",
@@ -137,6 +210,14 @@
    "op": "replace",
    "anchor": "            if r.get(\"rid\") == rid and r.get(\"op\") == \"attempt\":\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "        for r in recs:\n",
+    "            if r.get(\"rid\") == rid and r.get(\"op\") == \"attempt\":\n"
+   ],
+   "ctx_after": [
+    "        events.append(paths[\"events\"], {\n",
+    "            \"op\": \"attempt\", \"id\": tid, \"rid\": rid,\n"
+   ],
    "base_start": 540,
    "base_end": 542,
    "base_text": "                return 0\n    for tid in prepared.get(\"attempted_ids\", []):\n",
@@ -149,6 +230,14 @@
    "op": "replace",
    "anchor": "        })\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "            \"round_seq\": prepared.get(\"round_seq\", 0),\n",
+    "        })\n"
+   ],
+   "ctx_after": [
+    "\n",
+    "\n"
+   ],
    "base_start": 546,
    "base_end": 547,
    "base_text": "    return len(prepared.get(\"attempted_ids\", []))\n",
@@ -161,6 +250,14 @@
    "op": "replace",
    "anchor": "\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "# ---------- 六步总控 ----------\n",
+    "\n"
+   ],
+   "ctx_after": [
+    "    \"\"\"按固定顺序跑六步。返回每步实际写入数。\n",
+    "\n"
+   ],
    "base_start": 588,
    "base_end": 589,
    "base_text": "def commit(paths, prepared, extra_state=None):\n",
@@ -173,6 +270,14 @@
    "op": "insert",
    "anchor": "            % type(extra_state).__name__)\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "            \"commit() 的 extra_state 只允许 None，实际类型：%s\"\n",
+    "            % type(extra_state).__name__)\n"
+   ],
+   "ctx_after": [
+    "    # 提交入口校验：放在第一步之前，保证非法 prepared 不会留下半截提交。\n",
+    "    # step_state 内部还会再校验一次，那一层防的是绕过本函数的直接调用。\n"
+   ],
    "base_start": 603,
    "base_end": 603,
    "base_text": "",
@@ -185,6 +290,14 @@
    "op": "replace",
    "anchor": "\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "\n",
+    "\n"
+   ],
+   "ctx_after": [
+    "    \"\"\"校验一轮模型产出的事件。\n",
+    "\n"
+   ],
    "base_start": 59,
    "base_end": 60,
    "base_text": "def validate_ops(ops, prior_text):\n",
@@ -197,6 +310,14 @@
    "op": "insert",
    "anchor": "    prior_text 本轮之前的所有材料（self.md + 已归档想法 + 历史 log），拼成一坨\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "    ops        模型给的原始操作列表\n",
+    "    prior_text 本轮之前的所有材料（self.md + 已归档想法 + 历史 log），拼成一坨\n"
+   ],
+   "ctx_after": [
+    "\n",
+    "    返回 (accepted, rejected, warnings)\n"
+   ],
    "base_start": 64,
    "base_end": 64,
    "base_text": "",
@@ -209,6 +330,14 @@
    "op": "insert",
    "anchor": "    accepted, rejected, warnings = [], [], []\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "    \"\"\"\n",
+    "    accepted, rejected, warnings = [], [], []\n"
+   ],
+   "ctx_after": [
+    "\n",
+    "    for op in ops:\n"
+   ],
    "base_start": 68,
    "base_end": 68,
    "base_text": "",
@@ -221,6 +350,14 @@
    "op": "insert",
    "anchor": "\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "\n",
+    "\n"
+   ],
+   "ctx_after": [
+    "# ---------- 一轮 ----------\n",
+    "\n"
+   ],
    "base_start": 293,
    "base_end": 293,
    "base_text": "",
@@ -233,6 +370,14 @@
    "op": "replace",
    "anchor": "\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "# ---------- 一轮 ----------\n",
+    "\n"
+   ],
+   "ctx_after": [
+    "    p = paths()\n",
+    "    os.makedirs(INNER, exist_ok=True)\n"
+   ],
    "base_start": 295,
    "base_end": 296,
    "base_text": "def run_round(cfg, model_fn, crash_at=None):\n",
@@ -245,6 +390,14 @@
    "op": "insert",
    "anchor": "                        \"detail\": st_detail2}\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "                return {\"stopped\": \"state\", \"reason\": st_kind2,\n",
+    "                        \"detail\": st_detail2}\n"
+   ],
+   "ctx_after": [
+    "            commit.append_reject(p, rid, pr.get(\"round_seq\", 0),\n",
+    "                                 \"中止未提交轮次：模型产出前中断\")\n"
+   ],
    "base_start": 363,
    "base_end": 363,
    "base_text": "",
@@ -257,6 +410,14 @@
    "op": "insert",
    "anchor": "            st[\"round_seq\"] = pr.get(\"round_seq\", 0)   # 必须落盘，否则下次又从旧值 +1\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "            n = commit.rebuild_consecutive_rejects(p)\n",
+    "            st[\"round_seq\"] = pr.get(\"round_seq\", 0)   # 必须落盘，否则下次又从旧值 +1\n"
+   ],
+   "ctx_after": [
+    "            st[\"consecutive_rejects\"] = n\n",
+    "            atomic_json(p[\"state\"], st)\n"
+   ],
    "base_start": 367,
    "base_end": 367,
    "base_text": "",
@@ -269,6 +430,14 @@
    "op": "replace",
    "anchor": "        try:\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "        # pending 保留，下次可重试。\n",
+    "        try:\n"
+   ],
+   "ctx_after": [
+    "        except commit.StateUnsafe as e:\n",
+    "            # 只捕获 state 不可用这一种明确情况：转成停止结果，让调用方拿到\n"
+   ],
    "base_start": 396,
    "base_end": 397,
    "base_text": "            commit.commit(p, pr)\n",
@@ -281,6 +450,14 @@
    "op": "replace",
    "anchor": "    commit._crash(\"before_pending\")                 # 崩点 1：pending 还没写\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "    }\n",
+    "    commit._crash(\"before_pending\")                 # 崩点 1：pending 还没写\n"
+   ],
+   "ctx_after": [
+    "    atomic_json(os.path.join(INNER, \"pending.json\"),\n",
+    "                {\"rid\": rid, \"round_seq\": round_seq,\n"
+   ],
    "base_start": 475,
    "base_end": 476,
    "base_text": "    # 第一次落盘：只占住 rid 和 round_seq（设计：本轮 pending 在开始时分配并持久化）\n",
@@ -293,6 +470,14 @@
    "op": "insert",
    "anchor": "                {\"rid\": rid, \"round_seq\": round_seq,\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "    atomic_json(os.path.join(INNER, \"pending.json\"),\n",
+    "                {\"rid\": rid, \"round_seq\": round_seq,\n"
+   ],
+   "ctx_after": [
+    "                 \"prepared\": {\"rid\": rid, \"round_seq\": round_seq, \"events\": []},\n",
+    "                 \"done\": []})\n"
+   ],
    "base_start": 478,
    "base_end": 478,
    "base_text": "",
@@ -305,6 +490,14 @@
    "op": "replace",
    "anchor": "    corpus = prior_corpus(tasks, p[\"log\"])\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "    # 校验\n",
+    "    corpus = prior_corpus(tasks, p[\"log\"])\n"
+   ],
+   "ctx_after": [
+    "    violation = validate.quiet_violation(chosen, accepted)\n",
+    "    if violation:\n"
+   ],
    "base_start": 489,
    "base_end": 490,
    "base_text": "    accepted, _, warns = validate.validate_ops(result.get(\"events\") or [], corpus)\n",
@@ -317,6 +510,14 @@
    "op": "replace",
    "anchor": "    if violation:\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "    violation = validate.quiet_violation(chosen, accepted)\n",
+    "    if violation:\n"
+   ],
+   "ctx_after": [
+    "\n",
+    "    for op in accepted:\n"
+   ],
    "base_start": 492,
    "base_end": 511,
    "base_text": "        commit.append_reject(p, rid, round_seq, violation)\n        n = commit.rebuild_consecutive_rejects(p)\n        if n >= cfg[\"pause_after_consecutive_rejects\"]:\n            # 同上：PAUSED 必须可靠落盘，否则暂停标记会静默消失\n            atomic_json(os.path.join(INNER, \"PAUSED\"),\n                        {\"since\": events.now_str(), \"reason\": violation})\n        # 本轮 round_seq 必须落盘：否则下一轮还是从旧值 +1，\n        # 同一 round_seq 反复覆盖，连续拒绝计数永远停在 1（踩过一次）\n        state[\"round_seq\"] = round_seq\n        # 用 prepared 里已经算好的绝对值，而不是对当前 state 再 +1：\n        # 相对增量在「同一 prepared 被重放」时会累加，绝对值不会。\n        # 统计口径未变：prepared.state_patch.rounds 就是 轮次开始时 rounds + 1。\n        state[\"rounds\"] = prepared[\"state_patch\"][\"rounds\"]\n        state[\"consecutive_rejects\"] = n\n        atomic_json(p[\"state\"], state)\n        os.remove(os.path.join(INNER, \"pending.json\"))\n        # 同上；注意本批不解决 rounds 相对增量在重放时的重复累加\n        events.ensure_dir_synced(os.path.join(INNER, \"pending.json\"))\n        return {\"rejected\": violation, \"warnings\": warns}\n",
@@ -329,6 +530,14 @@
    "op": "insert",
    "anchor": "\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "        return {\"rejected\": violation, \"warnings\": warns}\n",
+    "\n"
+   ],
+   "ctx_after": [
+    "    for op in accepted:\n",
+    "        rec = dict(op)\n"
+   ],
    "base_start": 512,
    "base_end": 512,
    "base_text": "",
@@ -341,6 +550,14 @@
    "op": "replace",
    "anchor": "    for op in accepted:\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "\n",
+    "    for op in accepted:\n"
+   ],
+   "ctx_after": [
+    "        rec[\"round_seq\"] = round_seq\n",
+    "        rec.setdefault(\"eid\", events.new_eid())\n"
+   ],
    "base_start": 513,
    "base_end": 519,
    "base_text": "        rec = dict(op)\n        rec.setdefault(\"rid\", rid)\n        # round_seq 必须是程序给定的本轮轮次号，不允许模型自带。\n        # validate.validate_ops 不做字段白名单，模型输出里的任何字段都会原样\n        # 保留下来；若这里用 setdefault，模型塞一个 round_seq 就能污染轮次轴\n        # （replay 按记录自带值聚合、verify 按它判断同轮 reject/attempt 冲突）。\n",
@@ -353,6 +570,14 @@
    "op": "replace",
    "anchor": "        rec[\"round_seq\"] = round_seq\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "        # （replay 按记录自带值聚合、verify 按它判断同轮 reject/attempt 冲突）。\n",
+    "        rec[\"round_seq\"] = round_seq\n"
+   ],
+   "ctx_after": [
+    "        prepared[\"events\"].append(rec)\n",
+    "\n"
+   ],
    "base_start": 520,
    "base_end": 522,
    "base_text": "        rec.setdefault(\"eid\", events.new_eid())\n        rec.setdefault(\"t\", events.now_str())\n",
@@ -365,6 +590,14 @@
    "op": "replace",
    "anchor": "\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "        os._exit(9)\n",
+    "\n"
+   ],
+   "ctx_after": [
+    "\n",
+    "    if crash_at == 4:\n"
+   ],
    "base_start": 540,
    "base_end": 541,
    "base_text": "    done = commit.commit(p, prepared)\n",
@@ -377,6 +610,14 @@
    "op": "replace",
    "anchor": "    os.makedirs(INNER, exist_ok=True)\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "    lock_path = os.path.join(INNER, \"tick.lock\")\n",
+    "    os.makedirs(INNER, exist_ok=True)\n"
+   ],
+   "ctx_after": [
+    "        rc = 0\n",
+    "        for _ in range(args.rounds):\n"
+   ],
    "base_start": 588,
    "base_end": 594,
    "base_text": "    with open(lock_path, \"w\") as lf:\n        try:\n            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)\n        except BlockingIOError:\n            print(\"已有 tick 在跑，退出\")\n            return 0\n",
@@ -389,6 +630,14 @@
    "op": "replace",
    "anchor": "        for _ in range(args.rounds):\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "        rc = 0\n",
+    "        for _ in range(args.rounds):\n"
+   ],
+   "ctx_after": [
+    "            print(json.dumps(r, ensure_ascii=False)[:300])\n",
+    "            code = _exit_code_of(r)\n"
+   ],
    "base_start": 596,
    "base_end": 597,
    "base_text": "            r = run_round(cfg, model_fn, crash_at=args.crash_at)\n",
@@ -401,6 +650,14 @@
    "op": "replace",
    "anchor": "                break\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "                # 完整性停止：状态不会因为重试而改变，后续轮次无意义\n",
+    "                break\n"
+   ],
+   "ctx_after": [
+    "\n",
+    "\n"
+   ],
    "base_start": 603,
    "base_end": 604,
    "base_text": "    return rc\n",
@@ -413,6 +670,14 @@
    "op": "insert",
    "anchor": "        before = self._mk_mid_corrupt()\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "        import commit\n",
+    "        before = self._mk_mid_corrupt()\n"
+   ],
+   "ctx_after": [
+    "        n = commit.step_attempt(self.p, {\"rid\": \"r9\", \"round_seq\": 9,\n",
+    "                                         \"attempted_ids\": [\"t1\"]})\n"
+   ],
    "base_start": 864,
    "base_end": 864,
    "base_text": "",
@@ -425,6 +690,14 @@
    "op": "replace",
    "anchor": "                                         \"attempted_ids\": [\"t1\"]})\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "        n = commit.step_attempt(self.p, {\"rid\": \"r9\", \"round_seq\": 9,\n",
+    "                                         \"attempted_ids\": [\"t1\"]})\n"
+   ],
+   "ctx_after": [
+    "\n",
+    "\n"
+   ],
    "base_start": 866,
    "base_end": 869,
    "base_text": "        self.assertEqual(os.path.getsize(self.p[\"events\"]) >= before, True)\n        # 文件只可能变长（追加 attempt），绝不会因截断变短\n        self.assertGreaterEqual(os.path.getsize(self.p[\"events\"]), before)\n",
@@ -437,6 +710,14 @@
    "op": "replace",
    "anchor": "        data = json.loads(self._read(self.p[\"pending\"]).decode(\"utf-8\"))\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "        self.assertTrue(os.path.exists(self.p[\"pending\"]))\n",
+    "        data = json.loads(self._read(self.p[\"pending\"]).decode(\"utf-8\"))\n"
+   ],
+   "ctx_after": [
+    "        self.assertIsInstance(data[\"rid\"], str)\n",
+    "        self.assertTrue(data[\"rid\"], \"rid 不能为空\")\n"
+   ],
    "base_start": 3325,
    "base_end": 3327,
    "base_text": "        self.assertEqual(set(data.keys()), {\"rid\", \"round_seq\", \"prepared\", \"done\"},\n                         \"顶层键必须正好是这次写下的四个\")\n",
@@ -449,6 +730,14 @@
    "op": "insert",
    "anchor": "        self.assertEqual(data[\"round_seq\"], 1, \"state.round_seq=0 → 本轮为 1\")\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "        self.assertTrue(data[\"rid\"], \"rid 不能为空\")\n",
+    "        self.assertEqual(data[\"round_seq\"], 1, \"state.round_seq=0 → 本轮为 1\")\n"
+   ],
+   "ctx_after": [
+    "        self.assertEqual(data[\"done\"], [], \"首次落盘 done 必须是空列表\")\n",
+    "\n"
+   ],
    "base_start": 3330,
    "base_end": 3330,
    "base_text": "",
@@ -461,6 +750,14 @@
    "op": "replace",
    "anchor": "    def test_quiet_violation_paused_dir_sync_fail_keeps_pending(self):\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "\n",
+    "    def test_quiet_violation_paused_dir_sync_fail_keeps_pending(self):\n"
+   ],
+   "ctx_after": [
+    "        events.append(self.p[\"events\"],\n",
+    "                      {\"op\": \"create\", \"id\": \"t1\", \"rid\": \"seed\",\n"
+   ],
    "base_start": 3761,
    "base_end": 3762,
    "base_text": "        \"\"\"PAUSED 失败 → 异常上抛，state 未写、pending 未删。\"\"\"\n",
@@ -473,6 +770,14 @@
    "op": "insert",
    "anchor": "\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "                                    lambda *a, **k: {\"events\": []})\n",
+    "\n"
+   ],
+   "ctx_after": [
+    "        self.assertEqual(st[\"n\"], 1)\n",
+    "        self.assertTrue(os.path.exists(self.paused))\n"
+   ],
    "base_start": 3775,
    "base_end": 3775,
    "base_text": "",
@@ -485,6 +790,14 @@
    "op": "insert",
    "anchor": "        self.assertEqual(st[\"n\"], 1)\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "\n",
+    "        self.assertEqual(st[\"n\"], 1)\n"
+   ],
+   "ctx_after": [
+    "        self.assertTrue(os.path.exists(self.paused))\n",
+    "        self.assertEqual(self._json(self.paused)[\"reason\"],\n"
+   ],
    "base_start": 3776,
    "base_end": 3776,
    "base_text": "",
@@ -497,6 +810,14 @@
    "op": "insert",
    "anchor": "        self.assertFalse(os.path.exists(self.paused + \".tmp\"))\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "                         \"带入 1 条但没交代 t1\")\n",
+    "        self.assertFalse(os.path.exists(self.paused + \".tmp\"))\n"
+   ],
+   "ctx_after": [
+    "        self.assertTrue(os.path.exists(self.p[\"pending\"]),\n",
+    "                        \"PAUSED 写入失败时 pending 必须保留\")\n"
+   ],
    "base_start": 3780,
    "base_end": 3780,
    "base_text": "",
@@ -509,6 +830,14 @@
    "op": "replace",
    "anchor": "        self.assertTrue(os.path.exists(self.p[\"pending\"]),\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "        self.assertFalse(os.path.exists(self.paused + \".tmp\"))\n",
+    "        self.assertTrue(os.path.exists(self.p[\"pending\"]),\n"
+   ],
+   "ctx_after": [
+    "        s = self._json(self.p[\"state\"])\n",
+    "        self.assertEqual(s[\"round_seq\"], 0, \"state 写入在 PAUSED 之后，不该发生\")\n"
+   ],
    "base_start": 3781,
    "base_end": 3783,
    "base_text": "                        \"PAUSED 写入失败时 pending 必须保留\")\n        # state 的写入排在 PAUSED 之后，所以本轮 state 未更新\n",
@@ -521,6 +850,14 @@
    "op": "replace",
    "anchor": "        s = self._json(self.p[\"state\"])\n",
    "anchor_mode": "prev_line",
+   "ctx_before": [
+    "        # state 的写入排在 PAUSED 之后，所以本轮 state 未更新\n",
+    "        s = self._json(self.p[\"state\"])\n"
+   ],
+   "ctx_after": [
+    "\n",
+    "\n"
+   ],
    "base_start": 3784,
    "base_end": 3786,
    "base_text": "        self.assertEqual(s[\"round_seq\"], 0, \"state 写入在 PAUSED 之后，不该发生\")\n        self.assertEqual(s[\"rounds\"], 0)\n",

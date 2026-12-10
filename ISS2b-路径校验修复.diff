@@ -1,0 +1,129 @@
+--- .bak/1210-1610-pathfix/executor.py	2026-12-10 16:10:28.579313901 +0800
++++ tools/iss2b-executor/executor.py	2026-12-10 16:10:28.619313901 +0800
+@@ -64,11 +64,76 @@
+ 
+ 
+ def _verify_root():
+-    """校验 ROOT 定位。返回 (ok, detail)。"""
++    """校验 ROOT 定位。返回 (ok, detail)。
++
++    两道检查：
++      1. ROOT_ANCHORS 全部存在
++      2. 自指校验：ROOT/tools/iss2b-executor/executor.py 必须就是 _SELF
++         —— 防止 executor.py 被复制或移动到别处时 ROOT 静默算错
++    """
+     missing = [a for a in ROOT_ANCHORS if not os.path.exists(os.path.join(ROOT, a))]
+     if missing:
+         return False, "ROOT=%s 缺少锚点：%s" % (ROOT, ", ".join(missing))
+-    return True, "ROOT=%s（锚点全部存在）" % ROOT
++    expect_self = os.path.join(ROOT, "tools", "iss2b-executor", "executor.py")
++    if os.path.realpath(expect_self) != os.path.realpath(_SELF):
++        return False, ("ROOT=%s 自指校验失败：期望 %s，实际 %s"
++                       % (ROOT, expect_self, _SELF))
++    return True, "ROOT=%s（锚点全部存在，自指校验通过）" % ROOT
++
++
++def _verify_paths():
++    """统一校验所有派生路径彼此协调。返回 (ok, detail 列表)。
++
++    四个路径用四种不同方式推导，必须交叉确认它们指向同一个项目：
++      ROOT          ← dirname(dirname(dirname(_SELF)))
++      PATCHES_PATH  ← dirname(_SELF)/patches.json
++      BASELINE_DIR  ← ROOT/.bak/<baseline_name>
++      AUTH_FILE     ← ROOT/.bak/ISS2b-AUTHORIZE.json
++    """
++    detail = []
++    ok = True
++
++    # ROOT 自身
++    rok, rdetail = _verify_root()
++    detail.append(("ROOT", rok, rdetail))
++    ok &= rok
++
++    # PATCHES_PATH：必须在 ROOT 之下，且文件存在
++    inside = os.path.realpath(PATCHES_PATH).startswith(os.path.realpath(ROOT) + os.sep)
++    pexist = os.path.exists(PATCHES_PATH)
++    pok = inside and pexist
++    detail.append(("PATCHES_PATH", pok,
++                   "%s（在 ROOT 下=%s，存在=%s）" % (PATCHES_PATH, inside, pexist)))
++    ok &= pok
++
++    # BASELINE_DIR：必须存在，且含全部基线源文件
++    bexist = os.path.isdir(BASELINE_DIR)
++    need = ["events.py", "commit.py", "validate.py", "tick.py", "tests/test_bplus.py"]
++    bmiss = [f for f in need if not os.path.exists(os.path.join(BASELINE_DIR, f))]
++    bok = bexist and not bmiss
++    detail.append(("BASELINE_DIR", bok,
++                   "%s（目录存在=%s，缺文件=%s）"
++                   % (BASELINE_DIR, bexist, bmiss or "无")))
++    ok &= bok
++
++    # AUTH_FILE：父目录必须存在（文件本身可以不存在——那是「未授权」的正常状态）
++    adir = os.path.dirname(AUTH_FILE)
++    aok = os.path.isdir(adir)
++    detail.append(("AUTH_FILE", aok,
++                   "%s（父目录存在=%s；文件存在=%s——不存在属正常未授权）"
++                   % (AUTH_FILE, aok, os.path.exists(AUTH_FILE))))
++    ok &= aok
++
++    return ok, detail
++
++
++def print_paths():
++    ok, detail = _verify_paths()
++    print("── 路径一致性校验 ──")
++    for name, good, msg in detail:
++        print("  [%s] %-14s %s" % ("OK " if good else "BAD", name, msg))
++    print("  总判定：%s" % ("一致" if ok else "不一致"))
++    return ok
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -669,6 +734,10 @@
+                     help="流水线真实执行：写生产文件，必须过三道授权闸")
+     ap.add_argument("--run-id", default=None, help="流水线 run_id")
+     ap.add_argument("--scope", default="", help="批次列表，逗号分隔，如 B1,B2")
++    ap.add_argument("--baseline-dir", default=None,
++                    help="基线快照目录（默认 .bak/%s）" % DEFAULT_BASELINE_NAME)
++    ap.add_argument("--check-paths", action="store_true",
++                    help="只做路径一致性校验")
+     args = ap.parse_args()
+ 
+     if args.execute:
+@@ -682,6 +751,13 @@
+         print("       执行器可能被放在了错误层级（如扁平副本），请勿继续。")
+         return 3
+ 
++    global BASELINE_DIR
++    if args.baseline_dir:
++        BASELINE_DIR = os.path.abspath(args.baseline_dir)
++
++    if args.check_paths:
++        return 0 if print_paths() else 7
++
+     if args.pipeline and args.pipeline_apply:
+         print("[拒绝] --pipeline 与 --pipeline-apply 互斥，只能选一个")
+         return 2
+@@ -767,7 +843,10 @@
+ # 9 · 应用引擎（从基线重放到目标）
+ # ===========================================================================
+ 
+-BASELINE_DIR = os.path.join(ROOT, ".bak", "1210-0222-P1")
++# 基线快照目录。默认指向 P-1 开工前快照；可由 --baseline-dir 覆盖。
++# 不在模块级硬编码时间戳的可用性假设，启动时由 _verify_paths() 统一校验。
++DEFAULT_BASELINE_NAME = "1210-0222-P1"
++BASELINE_DIR = os.path.join(ROOT, ".bak", DEFAULT_BASELINE_NAME)
+ 
+ 
+ def _read_lines(path):
+@@ -1198,6 +1277,10 @@
+     print("ISS-2b 流水线  run_id=%s  scope=%s  apply=%s" % (run_id, scope, do_apply))
+     print("=" * 74)
+ 
++    if not print_paths():
++        print("[中止] 路径一致性校验未通过，不进入流水线。")
++        return 7
++
+     data, err = load_patches()
+     if err:
+         print("[中止] %s" % err)

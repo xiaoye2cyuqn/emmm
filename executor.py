@@ -64,11 +64,76 @@ ROOT_ANCHORS = ["tick.py", "commit.py", "events.py", "config.json", "docs"]
 
 
 def _verify_root():
-    """校验 ROOT 定位。返回 (ok, detail)。"""
+    """校验 ROOT 定位。返回 (ok, detail)。
+
+    两道检查：
+      1. ROOT_ANCHORS 全部存在
+      2. 自指校验：ROOT/tools/iss2b-executor/executor.py 必须就是 _SELF
+         —— 防止 executor.py 被复制或移动到别处时 ROOT 静默算错
+    """
     missing = [a for a in ROOT_ANCHORS if not os.path.exists(os.path.join(ROOT, a))]
     if missing:
         return False, "ROOT=%s 缺少锚点：%s" % (ROOT, ", ".join(missing))
-    return True, "ROOT=%s（锚点全部存在）" % ROOT
+    expect_self = os.path.join(ROOT, "tools", "iss2b-executor", "executor.py")
+    if os.path.realpath(expect_self) != os.path.realpath(_SELF):
+        return False, ("ROOT=%s 自指校验失败：期望 %s，实际 %s"
+                       % (ROOT, expect_self, _SELF))
+    return True, "ROOT=%s（锚点全部存在，自指校验通过）" % ROOT
+
+
+def _verify_paths():
+    """统一校验所有派生路径彼此协调。返回 (ok, detail 列表)。
+
+    四个路径用四种不同方式推导，必须交叉确认它们指向同一个项目：
+      ROOT          ← dirname(dirname(dirname(_SELF)))
+      PATCHES_PATH  ← dirname(_SELF)/patches.json
+      BASELINE_DIR  ← ROOT/.bak/<baseline_name>
+      AUTH_FILE     ← ROOT/.bak/ISS2b-AUTHORIZE.json
+    """
+    detail = []
+    ok = True
+
+    # ROOT 自身
+    rok, rdetail = _verify_root()
+    detail.append(("ROOT", rok, rdetail))
+    ok &= rok
+
+    # PATCHES_PATH：必须在 ROOT 之下，且文件存在
+    inside = os.path.realpath(PATCHES_PATH).startswith(os.path.realpath(ROOT) + os.sep)
+    pexist = os.path.exists(PATCHES_PATH)
+    pok = inside and pexist
+    detail.append(("PATCHES_PATH", pok,
+                   "%s（在 ROOT 下=%s，存在=%s）" % (PATCHES_PATH, inside, pexist)))
+    ok &= pok
+
+    # BASELINE_DIR：必须存在，且含全部基线源文件
+    bexist = os.path.isdir(BASELINE_DIR)
+    need = ["events.py", "commit.py", "validate.py", "tick.py", "tests/test_bplus.py"]
+    bmiss = [f for f in need if not os.path.exists(os.path.join(BASELINE_DIR, f))]
+    bok = bexist and not bmiss
+    detail.append(("BASELINE_DIR", bok,
+                   "%s（目录存在=%s，缺文件=%s）"
+                   % (BASELINE_DIR, bexist, bmiss or "无")))
+    ok &= bok
+
+    # AUTH_FILE：父目录必须存在（文件本身可以不存在——那是「未授权」的正常状态）
+    adir = os.path.dirname(AUTH_FILE)
+    aok = os.path.isdir(adir)
+    detail.append(("AUTH_FILE", aok,
+                   "%s（父目录存在=%s；文件存在=%s——不存在属正常未授权）"
+                   % (AUTH_FILE, aok, os.path.exists(AUTH_FILE))))
+    ok &= aok
+
+    return ok, detail
+
+
+def print_paths():
+    ok, detail = _verify_paths()
+    print("── 路径一致性校验 ──")
+    for name, good, msg in detail:
+        print("  [%s] %-14s %s" % ("OK " if good else "BAD", name, msg))
+    print("  总判定：%s" % ("一致" if ok else "不一致"))
+    return ok
 
 
 # ---------------------------------------------------------------------------
@@ -663,9 +728,16 @@ def main():
     ap.add_argument("--list-batches", action="store_true", help="打印批定义")
     ap.add_argument("--rollback-plan", action="store_true", help="打印无 git 回滚方案")
     ap.add_argument("--execute", action="store_true", help="（本阶段禁用）")
-    ap.add_argument("--pipeline", action="store_true", help="流水线演练（不写生产文件）")
+    ap.add_argument("--pipeline", action="store_true",
+                    help="流水线演练：只验证闸门与 patch 定位，不写生产文件")
+    ap.add_argument("--pipeline-apply", action="store_true",
+                    help="流水线真实执行：写生产文件，必须过三道授权闸")
     ap.add_argument("--run-id", default=None, help="流水线 run_id")
     ap.add_argument("--scope", default="", help="批次列表，逗号分隔，如 B1,B2")
+    ap.add_argument("--baseline-dir", default=None,
+                    help="基线快照目录（默认 .bak/%s）" % DEFAULT_BASELINE_NAME)
+    ap.add_argument("--check-paths", action="store_true",
+                    help="只做路径一致性校验")
     args = ap.parse_args()
 
     if args.execute:
@@ -679,15 +751,28 @@ def main():
         print("       执行器可能被放在了错误层级（如扁平副本），请勿继续。")
         return 3
 
-    if args.pipeline:
+    global BASELINE_DIR
+    if args.baseline_dir:
+        BASELINE_DIR = os.path.abspath(args.baseline_dir)
+
+    if args.check_paths:
+        return 0 if print_paths() else 7
+
+    if args.pipeline and args.pipeline_apply:
+        print("[拒绝] --pipeline 与 --pipeline-apply 互斥，只能选一个")
+        return 2
+
+    if args.pipeline or args.pipeline_apply:
+        do_apply = bool(args.pipeline_apply)
         if not args.run_id:
-            print("[拒绝] --pipeline 需要 --run-id")
+            print("[拒绝] %s 需要 --run-id"
+                  % ("--pipeline-apply" if do_apply else "--pipeline"))
             return 2
-        scope = [s.strip() for s in args.scope.split(",") if s.strip()]
+        scope = [x.strip() for x in args.scope.split(",") if x.strip()]
         if not scope:
-            print("[拒绝] --pipeline 需要 --scope")
+            print("[拒绝] 需要 --scope")
             return 2
-        return run_pipeline(args.run_id, scope, do_apply=False)
+        return run_pipeline(args.run_id, scope, do_apply=do_apply)
 
     if args.rollback_plan:
         print(ROLLBACK_PLAN)
@@ -758,7 +843,10 @@ def check_patches_integrity(data):
 # 9 · 应用引擎（从基线重放到目标）
 # ===========================================================================
 
-BASELINE_DIR = os.path.join(ROOT, ".bak", "1210-0222-P1")
+# 基线快照目录。默认指向 P-1 开工前快照；可由 --baseline-dir 覆盖。
+# 不在模块级硬编码时间戳的可用性假设，启动时由 _verify_paths() 统一校验。
+DEFAULT_BASELINE_NAME = "1210-0222-P1"
+BASELINE_DIR = os.path.join(ROOT, ".bak", DEFAULT_BASELINE_NAME)
 
 
 def _read_lines(path):
@@ -766,23 +854,94 @@ def _read_lines(path):
         return f.readlines()
 
 
+class AnchorError(Exception):
+    """锚点定位失败。code ∈ {ANCHOR_MISSING, ANCHOR_AMBIGUOUS, CONTEXT_MISMATCH}。"""
+
+    def __init__(self, code, detail):
+        super().__init__("%s: %s" % (code, detail))
+        self.code = code
+        self.detail = detail
+
+
+def _find_anchor_positions(lines, anchor):
+    """返回 anchor 行在 lines 中的所有下标（逐行精确相等，不做模糊匹配）。"""
+    return [i for i, ln in enumerate(lines) if ln == anchor]
+
+
+def locate_patch(lines, p):
+    """按 anchor + base_text 联合定位 patch 的作用区间。
+
+    规则（不依赖 base_start 行号）：
+      · anchor_mode == "file_head"：位置固定为文件开头（下标 0）
+      · anchor_mode == "prev_line"：
+          1. 找出 anchor 行的全部候选位置
+          2. 候选为 0        → ANCHOR_MISSING
+          3. 在每个候选之后比对 base_text：
+               恰好 1 个候选的后续内容 == base_text → 定位成功
+               0 个                                 → CONTEXT_MISMATCH
+               >=2 个                                → ANCHOR_AMBIGUOUS
+    返回 (start, end)。
+    """
+    if p["anchor_mode"] == "file_head":
+        start = 0
+        n = len(p["base_text"].splitlines(keepends=True))
+        if "".join(lines[0:n]) != p["base_text"]:
+            raise AnchorError("CONTEXT_MISMATCH",
+                              "文件头内容与 base_text 不符")
+    else:
+        anchor = p["anchor"]
+        cands = _find_anchor_positions(lines, anchor)
+        if not cands:
+            raise AnchorError("ANCHOR_MISSING",
+                              "锚点 %r 在目标中未出现" % (anchor[:50] if anchor else anchor))
+        want = p["base_text"].splitlines(keepends=True)
+        n = len(want)
+        cb = "".join(p.get("ctx_before") or [])
+        ca = "".join(p.get("ctx_after") or [])
+        hits = []
+        for i in cands:
+            start = i + 1
+            end = start + n
+            # 三段联合校验：前置上下文 + base_text + 后置上下文
+            if cb and "".join(lines[max(0, start - len(cb.splitlines())):start]) != cb:
+                continue
+            if "".join(lines[start:end]) != p["base_text"]:
+                continue
+            if ca and "".join(lines[end:end + len(ca.splitlines())]) != ca:
+                continue
+            hits.append(start)
+        if not hits:
+            raise AnchorError("CONTEXT_MISMATCH",
+                              "锚点出现 %d 次，但没有任何一处的「上下文+base_text」完全匹配"
+                              % len(cands))
+        if len(hits) > 1:
+            raise AnchorError("ANCHOR_AMBIGUOUS",
+                              "锚点出现 %d 次，其中 %d 处上下文与 base_text 同时匹配，无法唯一定位"
+                              % (len(cands), len(hits)))
+        start = hits[0]
+    return start, start + len(p["base_text"].splitlines(keepends=True))
+
+
 def apply_patches_to_buffer(lines, patches):
     """把一组 patch 应用到行列表，返回 (新行列表, 日志)。
 
-    逆序应用（base_start 大的先做），避免偏移影响。
+    每个 patch 都用 anchor + base_text 联合定位，不使用 base_start 行号。
+    任一定位失败立即返回 (None, log)，不继续应用后续 patch。
     """
     log = []
     out = list(lines)
-    for p in sorted(patches, key=lambda x: x["base_start"], reverse=True):
-        i1, i2 = p["base_start"], p["base_end"]
-        # 上下文校验：被替换的基线内容必须与记录一致
-        actual = "".join(out[i1:i2])
+    for p in patches:
+        try:
+            start, end = locate_patch(out, p)
+        except AnchorError as e:
+            return None, log + [(e.code, p["pid"], e.detail)]
+        actual = "".join(out[start:end])
         if actual != p["base_text"]:
-            return None, log + [("MISMATCH", p["pid"],
-                                 "基线内容不符：期望 %r 实际 %r"
+            return None, log + [("CONTEXT_MISMATCH", p["pid"],
+                                 "定位到的区间内容不符：期望 %r 实际 %r"
                                  % (p["base_text"][:40], actual[:40]))]
-        out[i1:i2] = p["new_text"].splitlines(keepends=True)
-        log.append(("OK", p["pid"], "%s@%d:%d" % (p["op"], i1, i2)))
+        out[start:end] = p["new_text"].splitlines(keepends=True)
+        log.append(("OK", p["pid"], "%s@%d:%d" % (p["op"], start, end)))
     return out, log
 
 
@@ -1108,10 +1267,19 @@ def gate3_dryrun_first(run_id):
 # ===========================================================================
 
 def run_pipeline(run_id, scope, do_apply=False):
-    """全自动流水线。do_apply=False 时只演练（不写生产文件）。"""
+    """全自动流水线。
+
+    do_apply=False（--pipeline）       ：演练。仍过闸一、闸三；不写任何生产文件。
+    do_apply=True （--pipeline-apply）：真实执行。必须过闸一 + 闸二 + 闸三，
+                                        缺任一即拒绝，绝不降级为演练后继续写盘。
+    """
     print("=" * 74)
     print("ISS-2b 流水线  run_id=%s  scope=%s  apply=%s" % (run_id, scope, do_apply))
     print("=" * 74)
+
+    if not print_paths():
+        print("[中止] 路径一致性校验未通过，不进入流水线。")
+        return 7
 
     data, err = load_patches()
     if err:
