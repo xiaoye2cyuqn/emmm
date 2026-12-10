@@ -368,7 +368,14 @@ class TestD4Recovery(unittest.TestCase):
         self.cfg = scheduler.load_config(os.path.join(ROOT, "config.json"))
         self.p = tick.paths()
 
+        # 第 0 批锁凭据适配：run_round/commit 需要 acquire_lock 签发的凭据
+        self._lock_token = commit.acquire_lock(
+            os.path.join(self.inner, "tick.lock"))
     def tearDown(self):
+        # 第 0 批锁凭据适配：先释放锁，再清理临时目录
+        if getattr(self, "_lock_token", None) is not None:
+            commit.release_lock(self._lock_token)
+            self._lock_token = None
         os.environ.pop("ICARUS_INNER", None)
         import tick
         importlib.reload(tick)
@@ -420,7 +427,7 @@ class TestD4Recovery(unittest.TestCase):
 
     def test_valid_min_aborts(self):
         self._min_pending()
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertIn("aborted_before_model", r)
         self.assertEqual(r["consecutive_rejects"], 1)
         self.assertFalse(self._pending_exists())
@@ -429,7 +436,7 @@ class TestD4Recovery(unittest.TestCase):
     def test_valid_full_empty_events_commits(self):
         """D-4 核心：合法空 events 必须正常提交，不记 reject。"""
         self._full_pending(events=[], attempted=["t1"])
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertIn("recovered", r)
         self.assertNotIn("consecutive_rejects", r)
         self.assertFalse(self._pending_exists())
@@ -444,7 +451,7 @@ class TestD4Recovery(unittest.TestCase):
         """
         want = [self._event("e1"), self._event("e2", op="note")]
         self._full_pending(events=want)
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertIn("recovered", r)
         self.assertNotIn("consecutive_rejects", r)
         self.assertFalse(self._pending_exists())
@@ -458,7 +465,7 @@ class TestD4Recovery(unittest.TestCase):
         want = [self._event("e1"), self._event("e2", op="note")]
         self._full_pending(events=want)
         self._append_events([want[0]])          # 只写第一条
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertIn("recovered", r)
         recs, _, _ = events.read_events_strict(self.p["events"])
         self.assertEqual(len(recs), 2)          # 已补齐
@@ -469,7 +476,7 @@ class TestD4Recovery(unittest.TestCase):
         want = [self._event("e1"), self._event("e2", op="note")]
         self._full_pending(events=want)
         self._append_events(want)
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertIn("recovered", r)
         recs, _, _ = events.read_events_strict(self.p["events"])
         eids = [x["eid"] for x in recs if x.get("op") != "attempt"]
@@ -480,7 +487,7 @@ class TestD4Recovery(unittest.TestCase):
         path = os.path.join(self.inner, "pending.json")
         with open(path, "wb") as f:
             f.write(b"{broken")
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertEqual(r.get("stopped"), "pending")
         self.assertTrue(os.path.exists(path))
         with open(path, "rb") as f:
@@ -490,7 +497,7 @@ class TestD4Recovery(unittest.TestCase):
         """UNKNOWN_STRUCTURE 必须停止并保留原文件（A-8 不授权）。"""
         self._write_pending({"prepared": {"rid": "r1", "round_seq": 1,
                                           "events": [], "foo": 1}})
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertEqual(r.get("stopped"), "pending")
         self.assertEqual(r.get("reason"), "UNKNOWN_STRUCTURE")
         self.assertTrue(self._pending_exists())
@@ -502,7 +509,7 @@ class TestD4Recovery(unittest.TestCase):
         with open(self.p["events"], "a", encoding="utf-8") as f:
             f.write("{bad}\n")
         before = os.stat(self.p["events"]).st_size
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertEqual(r.get("stopped"), "events")
         self.assertEqual(os.stat(self.p["events"]).st_size, before)
         self.assertTrue(self._pending_exists())
@@ -514,7 +521,7 @@ class TestD4Recovery(unittest.TestCase):
         with open(self.p["events"], "a", encoding="utf-8") as f:
             f.write('{"v":1,"eid":"e2"')       # 尾部残缺
         before = os.stat(self.p["events"]).st_size
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertIn("recovered", r)
         # 判定阶段未截断；提交阶段 step_events 可能修复，这里只断言不抛错
 
@@ -585,7 +592,14 @@ class TestP1PartialWrite(unittest.TestCase):
         self.cfg = scheduler.load_config(os.path.join(ROOT, "config.json"))
         self.p = tick.paths()
 
+        # 第 0 批锁凭据适配：run_round/commit 需要 acquire_lock 签发的凭据
+        self._lock_token = commit.acquire_lock(
+            os.path.join(self.inner, "tick.lock"))
     def tearDown(self):
+        # 第 0 批锁凭据适配：先释放锁，再清理临时目录
+        if getattr(self, "_lock_token", None) is not None:
+            commit.release_lock(self._lock_token)
+            self._lock_token = None
         os.environ.pop("ICARUS_INNER", None)
         import tick
         importlib.reload(tick)
@@ -631,7 +645,7 @@ class TestP1PartialWrite(unittest.TestCase):
         """1 字节残缺 `{` → 必须 recovered，不得 reject。"""
         self._write_tail(b"{")
         self._full_pending(events=[self._event("e1")])
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertIn("recovered", r)
         self.assertEqual(self._eids(), ["e1"])
         self.assertFalse(self._pending_exists())
@@ -641,7 +655,7 @@ class TestP1PartialWrite(unittest.TestCase):
         """3 字节残缺 `{"e` → 必须 recovered。"""
         self._write_tail(b'{"e')
         self._full_pending(events=[self._event("e1")])
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertIn("recovered", r)
         self.assertEqual(self._eids(), ["e1"])
 
@@ -649,14 +663,14 @@ class TestP1PartialWrite(unittest.TestCase):
         """7 字节残缺 `{"eid":` → 必须 recovered。"""
         self._write_tail(b'{"eid":')
         self._full_pending(events=[self._event("e1")])
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertIn("recovered", r)
         self.assertEqual(self._eids(), ["e1"])
 
     def test_p1_empty_events_zero_write(self):
         """events 完全为空 → 走 commit 写全部。"""
         self._full_pending(events=[self._event("e1"), self._event("e2", "note")])
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertIn("recovered", r)
         self.assertEqual(self._eids(), ["e1", "e2"])
 
@@ -666,7 +680,7 @@ class TestP1PartialWrite(unittest.TestCase):
         e2 = self._event("e2", "note")
         self._full_pending(events=[e1, e2])
         events.append(self.p["events"], e1)
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertIn("recovered", r)
         self.assertEqual(self._eids(), ["e1", "e2"])
 
@@ -677,7 +691,7 @@ class TestP1PartialWrite(unittest.TestCase):
         self._full_pending(events=[e1, e2])
         events.append(self.p["events"], e1)
         events.append(self.p["events"], e2)
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertIn("recovered", r)
         self.assertEqual(self._eids(), ["e1", "e2"])     # 无重复
 
@@ -688,7 +702,7 @@ class TestP1PartialWrite(unittest.TestCase):
             json.dump({"rid": "r1", "round_seq": 1,
                        "prepared": {"rid": "r1", "round_seq": 1, "events": []},
                        "done": []}, f, ensure_ascii=False)
-        r = self.tick.run_round(self.cfg, self._no_model())
+        r = self.tick.run_round(self.cfg, self._no_model(), lock_token=self._lock_token)
         self.assertIn("aborted_before_model", r)
         self.assertEqual(r["consecutive_rejects"], 1)
         self.assertFalse(self._pending_exists())
@@ -714,7 +728,14 @@ class TestP7ReadOnlyPaths(unittest.TestCase):
         self.cfg = scheduler.load_config(os.path.join(ROOT, "config.json"))
         self.p = tick.paths()
 
+        # 第 0 批锁凭据适配：run_round/commit 需要 acquire_lock 签发的凭据
+        self._lock_token = commit.acquire_lock(
+            os.path.join(self.inner, "tick.lock"))
     def tearDown(self):
+        # 第 0 批锁凭据适配：先释放锁，再清理临时目录
+        if getattr(self, "_lock_token", None) is not None:
+            commit.release_lock(self._lock_token)
+            self._lock_token = None
         os.environ.pop("ICARUS_INNER", None)
         import tick, manage
         importlib.reload(tick)
@@ -749,7 +770,7 @@ class TestP7ReadOnlyPaths(unittest.TestCase):
 
     def test_p7_t1_fresh_round_mid_corrupt_stops(self):
         before = self._mk_mid_corrupt()
-        r = self.tick.run_round(self.cfg, self.tick.script_model)
+        r = self.tick.run_round(self.cfg, self.tick.script_model, lock_token=self._lock_token)
         self.assertEqual(r.get("stopped"), "events")
         self.assertEqual(os.path.getsize(self.p["events"]), before)  # 不截断
 
@@ -773,7 +794,7 @@ class TestP7ReadOnlyPaths(unittest.TestCase):
         # 测点，不改变它断言的内容。
         with open(self.p["state"], "w", encoding="utf-8") as f:
             json.dump({"round_seq": 0, "rounds": 0, "consecutive_rejects": 0}, f)
-        r = self.tick.run_round(self.cfg, self.tick.script_model)
+        r = self.tick.run_round(self.cfg, self.tick.script_model, lock_token=self._lock_token)
         self.assertNotIn("stopped", r)
 
         with open(self.p["events"], "rb") as f:
@@ -850,7 +871,7 @@ class TestP7ReadOnlyPaths(unittest.TestCase):
                   encoding="utf-8") as f:
             json.dump({"rid": "r1", "round_seq": 1, "prepared": pr, "done": []},
                       f, ensure_ascii=False)
-        r = self.tick.run_round(self.cfg, self.tick.script_model)
+        r = self.tick.run_round(self.cfg, self.tick.script_model, lock_token=self._lock_token)
         self.assertIn("recovered", r)
         after = os.path.getsize(self.p["events"])
         self.assertLess(after, before)                    # 截断了
@@ -910,7 +931,14 @@ class TestP3Truncation(unittest.TestCase):
         self.cfg = scheduler.load_config(os.path.join(ROOT, "config.json"))
         self.p = tick.paths()
 
+        # 第 0 批锁凭据适配：run_round/commit 需要 acquire_lock 签发的凭据
+        self._lock_token = commit.acquire_lock(
+            os.path.join(self.inner, "tick.lock"))
     def tearDown(self):
+        # 第 0 批锁凭据适配：先释放锁，再清理临时目录
+        if getattr(self, "_lock_token", None) is not None:
+            commit.release_lock(self._lock_token)
+            self._lock_token = None
         os.environ.pop("ICARUS_INNER", None)
         import tick
         importlib.reload(tick)
@@ -959,7 +987,7 @@ class TestP3Truncation(unittest.TestCase):
 
         # 提交阶段：精确截断
         self._full_pending([e1, e2])
-        r = self.tick.run_round(self.cfg, self.tick.script_model)
+        r = self.tick.run_round(self.cfg, self.tick.script_model, lock_token=self._lock_token)
         self.assertIn("recovered", r)
 
         after = os.path.getsize(self.p["events"])
@@ -979,7 +1007,7 @@ class TestP3Truncation(unittest.TestCase):
         self.assertEqual(recs, [])
 
         self._full_pending([self._event("e1")])
-        r = self.tick.run_round(self.cfg, self.tick.script_model)
+        r = self.tick.run_round(self.cfg, self.tick.script_model, lock_token=self._lock_token)
         self.assertIn("recovered", r)
         # 残缺被清空后写入 e1
         self.assertEqual(self._read(), self._ser(self._event("e1")))
@@ -1006,7 +1034,7 @@ class TestP3Truncation(unittest.TestCase):
         self.assertEqual(os.path.getsize(self.p["events"]), before)
 
         self._full_pending([e1, e2])
-        r = self.tick.run_round(self.cfg, self.tick.script_model)
+        r = self.tick.run_round(self.cfg, self.tick.script_model, lock_token=self._lock_token)
         self.assertIn("recovered", r)
         self.assertEqual(os.path.getsize(self.p["events"]) >= before, True)
 
@@ -1019,7 +1047,7 @@ class TestP3Truncation(unittest.TestCase):
             f.write(data)
         before = len(data)
         self._full_pending([self._event("e1")])
-        r = self.tick.run_round(self.cfg, self.tick.script_model)
+        r = self.tick.run_round(self.cfg, self.tick.script_model, lock_token=self._lock_token)
         self.assertEqual(r.get("stopped"), "events")
         self.assertEqual(os.path.getsize(self.p["events"]), before)
         self.assertTrue(self._pending_exists())
@@ -1032,7 +1060,7 @@ class TestP3Truncation(unittest.TestCase):
         with open(self.p["events"], "wb") as f:
             f.write(data)
         before = len(data)
-        r = self.tick.run_round(self.cfg, self.tick.script_model)
+        r = self.tick.run_round(self.cfg, self.tick.script_model, lock_token=self._lock_token)
         self.assertEqual(r.get("stopped"), "events")
         self.assertEqual(os.path.getsize(self.p["events"]), before)
 
@@ -1054,13 +1082,13 @@ class TestP3Truncation(unittest.TestCase):
         # 导致同进程后续用例的文件对象失去 truncate
         with mock.patch("events.read_records", boom):
             with self.assertRaises(OSError):
-                self.tick.run_round(self.cfg, self.tick.script_model)
+                self.tick.run_round(self.cfg, self.tick.script_model, lock_token=self._lock_token)
 
         self.assertEqual(os.path.getsize(self.p["events"]), before)
         self.assertTrue(self._pending_exists())
 
         # 下次重试可成功
-        r = self.tick.run_round(self.cfg, self.tick.script_model)
+        r = self.tick.run_round(self.cfg, self.tick.script_model, lock_token=self._lock_token)
         self.assertIn("recovered", r)
 
     # ---- T7：truncate 成功但 fsync 失败 ----
@@ -1079,7 +1107,7 @@ class TestP3Truncation(unittest.TestCase):
 
         with mock.patch("os.fsync", always_fail):
             with self.assertRaises(OSError):
-                self.tick.run_round(self.cfg, self.tick.script_model)
+                self.tick.run_round(self.cfg, self.tick.script_model, lock_token=self._lock_token)
 
         # truncate 已生效（内存中文件长度已变）
         self.assertEqual(os.path.getsize(self.p["events"]),
@@ -2139,7 +2167,14 @@ class TestH1aDirPersistence(unittest.TestCase):
         self._orig_crash = commit.CRASH_HOOK
         commit.CRASH_HOOK = None
 
+        # 第 0 批锁凭据适配：run_round/commit 需要 acquire_lock 签发的凭据
+        self._lock_token = commit.acquire_lock(
+            os.path.join(self.inner, "tick.lock"))
     def tearDown(self):
+        # 第 0 批锁凭据适配：先释放锁，再清理临时目录
+        if getattr(self, "_lock_token", None) is not None:
+            commit.release_lock(self._lock_token)
+            self._lock_token = None
         commit.CRASH_HOOK = self._orig_crash
         shutil.rmtree(self.d, ignore_errors=True)
 
@@ -2297,7 +2332,7 @@ class TestH1aDirPersistence(unittest.TestCase):
              mock.patch("commit.step_attempt", side_effect=lambda *a: touched.append("attempt")), \
              mock.patch("commit.step_state", side_effect=lambda *a: touched.append("state")):
             with self.assertRaises(OSError):
-                commit.commit(self.p, self._prepared(["e1"]))
+                commit.commit(self.p, self._prepared(["e1"]), lock_token=self._lock_token)
 
         self.assertEqual(touched, [], "后续五步一步都不该执行")
         self.assertFalse(os.path.exists(self.p["state"]), "state 不该被创建")
@@ -2306,7 +2341,7 @@ class TestH1aDirPersistence(unittest.TestCase):
 
     def test_success_commit_completes(self):
         """目录 fsync 成功 → 六步走完。"""
-        done = commit.commit(self.p, self._prepared(["e1"]))
+        done = commit.commit(self.p, self._prepared(["e1"]), lock_token=self._lock_token)
         self.assertEqual(done["events"], 1)
         self.assertIn("state", done)
         self.assertTrue(os.path.exists(self.p["state"]))
@@ -2686,7 +2721,14 @@ class TestH1aCommitTailDirSync(unittest.TestCase):
         self._orig_crash = commit.CRASH_HOOK
         commit.CRASH_HOOK = None
 
+        # 第 0 批锁凭据适配：run_round/commit 需要 acquire_lock 签发的凭据
+        self._lock_token = commit.acquire_lock(
+            os.path.join(self.inner, "tick.lock"))
     def tearDown(self):
+        # 第 0 批锁凭据适配：先释放锁，再清理临时目录
+        if getattr(self, "_lock_token", None) is not None:
+            commit.release_lock(self._lock_token)
+            self._lock_token = None
         commit.CRASH_HOOK = self._orig_crash
         shutil.rmtree(self.d, ignore_errors=True)
 
@@ -2723,7 +2765,7 @@ class TestH1aCommitTailDirSync(unittest.TestCase):
              mock.patch("commit.step_log", self._wrap_step("step_log", timeline)), \
              mock.patch("commit.step_attempt", self._wrap_step("step_attempt", timeline)), \
              mock.patch("commit.step_state", self._wrap_step("step_state", timeline)):
-            done = commit.commit(self.p, self._prepared())
+            done = commit.commit(self.p, self._prepared(), lock_token=self._lock_token)
 
         steps = [n for (k, n) in timeline if k == "step"]
         self.assertEqual(steps, ["step_events", "step_probe", "step_self",
@@ -2766,7 +2808,7 @@ class TestH1aCommitTailDirSync(unittest.TestCase):
 
         # 只让 commit 末尾那次失败：先记录正常调用次数
         with mock.patch("events.ensure_dir_synced", spy):
-            commit.commit(self.p, self._prepared())
+            commit.commit(self.p, self._prepared(), lock_token=self._lock_token)
         total = n["c"]
         self.assertGreaterEqual(total, 2, "step_events 内 + 末尾至少两次")
 
@@ -2785,7 +2827,7 @@ class TestH1aCommitTailDirSync(unittest.TestCase):
 
         with mock.patch("events.ensure_dir_synced", fail_at_last):
             with self.assertRaises(OSError):
-                commit.commit(self.p, self._prepared())
+                commit.commit(self.p, self._prepared(), lock_token=self._lock_token)
 
         with open(self.p["pending"], "rb") as f:
             self.assertEqual(f.read(), pending_data, "pending 必须原样保留")
@@ -2805,7 +2847,7 @@ class TestH1aCommitTailDirSync(unittest.TestCase):
         with mock.patch("events.ensure_dir_synced", spy), \
              mock.patch("commit.step_log", boom_log):
             with self.assertRaises(OSError):
-                commit.commit(self.p, self._prepared())
+                commit.commit(self.p, self._prepared(), lock_token=self._lock_token)
 
         # 只有 step_events 内部那两次（append 首建 + step_events 末尾）
         self.assertEqual(len(timeline), 2,
@@ -2839,7 +2881,7 @@ class TestH1aCommitTailDirSync(unittest.TestCase):
                 os.path.join(tick.ROOT, "config.json"))
             with mock.patch("events.ensure_dir_synced", spy):
                 # VALID_MIN 分支在调用模型之前就返回，model_fn 不会被使用
-                out = tick.run_round(cfg, lambda *a, **k: None)
+                out = tick.run_round(cfg, lambda *a, **k: None, lock_token=self._lock_token)
 
             self.assertIsInstance(out, dict)
             self.assertIn("aborted_before_model", out, "应走 VALID_MIN 分支")
@@ -2880,7 +2922,14 @@ class TestH1aR12FullRecoveryChain(unittest.TestCase):
         self.rid = "r-recover-1"
         self.seq = 3
 
+        # 第 0 批锁凭据适配：run_round/commit 需要 acquire_lock 签发的凭据
+        self._lock_token = commit.acquire_lock(
+            os.path.join(self.inner, "tick.lock"))
     def tearDown(self):
+        # 第 0 批锁凭据适配：先释放锁，再清理临时目录
+        if getattr(self, "_lock_token", None) is not None:
+            commit.release_lock(self._lock_token)
+            self._lock_token = None
         commit.CRASH_HOOK = self._orig_crash
         os.environ.pop("ICARUS_INNER", None)
         import tick
@@ -2954,7 +3003,7 @@ class TestH1aR12FullRecoveryChain(unittest.TestCase):
         # ---- 第一次：六步全完成，末尾 fsync 抛错 ----
         with mock.patch("events.ensure_dir_synced", fail_on_last):
             with self.assertRaises(OSError):
-                self.tick.run_round(self._cfg(), lambda *a, **k: None)
+                self.tick.run_round(self._cfg(), lambda *a, **k: None, lock_token=self._lock_token)
 
         self.assertEqual(ev_n["n"], 3,
                          "events 首建 1 次 + step_events 末尾 1 次 + commit 末尾 1 次")
@@ -2987,7 +3036,7 @@ class TestH1aR12FullRecoveryChain(unittest.TestCase):
             return real2(path)
 
         with mock.patch("events.ensure_dir_synced", spy):
-            out = self.tick.run_round(self._cfg(), lambda *a, **k: None)
+            out = self.tick.run_round(self._cfg(), lambda *a, **k: None, lock_token=self._lock_token)
 
         self.assertIsInstance(out, dict)
         self.assertEqual(out.get("recovered"), self.rid, "走 VALID_FULL 恢复")
@@ -3092,7 +3141,14 @@ class TestH1bBatch1AtomicDirSync(unittest.TestCase):
         self.p = tick.paths()
         self.p["pending"] = os.path.join(self.inner, "pending.json")
 
+        # 第 0 批锁凭据适配：run_round/commit 需要 acquire_lock 签发的凭据
+        self._lock_token = commit.acquire_lock(
+            os.path.join(self.inner, "tick.lock"))
     def tearDown(self):
+        # 第 0 批锁凭据适配：先释放锁，再清理临时目录
+        if getattr(self, "_lock_token", None) is not None:
+            commit.release_lock(self._lock_token)
+            self._lock_token = None
         # 关键顺序：先把 ICARUS_INNER 指向一个**不会被删**的安全目录再 reload，
         # 禁止 reload 后 tick.INNER 指回生产 inner/。
         safe = tempfile.mkdtemp(prefix="bplus-b1-safe-")
@@ -3220,7 +3276,7 @@ class TestH1bBatch1AtomicDirSync(unittest.TestCase):
             os.path.join(self.tick.ROOT, "config.json"))
         with mock.patch("events.ensure_dir_synced", fail_on_state):
             with self.assertRaises(OSError):
-                self.tick.run_round(cfg, lambda *a, **k: None)
+                self.tick.run_round(cfg, lambda *a, **k: None, lock_token=self._lock_token)
 
         self.assertTrue(os.path.exists(self.p["pending"]),
                         "目录 fsync 失败时 pending 必须保留")
@@ -3334,7 +3390,7 @@ class TestH1bBatch1AtomicDirSync(unittest.TestCase):
                 os.path.join(self.tick.ROOT, "config.json"))
             with mock.patch("events.ensure_dir_synced", fail_on_pending):
                 with self.assertRaises(OSError):
-                    self.tick.run_round(cfg, model_fn)
+                    self.tick.run_round(cfg, model_fn, lock_token=self._lock_token)
         finally:
             commit.CRASH_HOOK = saved_hook
 
@@ -3420,7 +3476,14 @@ class TestH1bBatch2PendingRemoveDirSync(unittest.TestCase):
         self._orig_crash = commit.CRASH_HOOK
         commit.CRASH_HOOK = None
 
+        # 第 0 批锁凭据适配：run_round/commit 需要 acquire_lock 签发的凭据
+        self._lock_token = commit.acquire_lock(
+            os.path.join(self.inner, "tick.lock"))
     def tearDown(self):
+        # 第 0 批锁凭据适配：先释放锁，再清理临时目录
+        if getattr(self, "_lock_token", None) is not None:
+            commit.release_lock(self._lock_token)
+            self._lock_token = None
         commit.CRASH_HOOK = self._orig_crash
         # 先把环境指向不会被删的安全目录再 reload，禁止模块指回生产 inner/
         safe = tempfile.mkdtemp(prefix="bplus-b2-safe-")
@@ -3499,7 +3562,7 @@ class TestH1bBatch2PendingRemoveDirSync(unittest.TestCase):
 
         with mock.patch("events.ensure_dir_synced", spy):
             with self.assertRaises(OSError):
-                self.tick.run_round(self._cfg(), lambda *a, **k: None)
+                self.tick.run_round(self._cfg(), lambda *a, **k: None, lock_token=self._lock_token)
 
         self.assertEqual(st["n"], 1,
                          "VALID_MIN 分支下 pending 路径只该在删除后被 fsync 一次")
@@ -3528,7 +3591,7 @@ class TestH1bBatch2PendingRemoveDirSync(unittest.TestCase):
 
         with mock.patch("events.ensure_dir_synced", spy):
             with self.assertRaises(OSError):
-                self.tick.run_round(cfg, lambda *a, **k: None)
+                self.tick.run_round(cfg, lambda *a, **k: None, lock_token=self._lock_token)
 
         self.assertTrue(os.path.exists(self.paused),
                         "PAUSED 在删 pending 之前已写（既有顺序，本批不改）")
@@ -3542,7 +3605,7 @@ class TestH1bBatch2PendingRemoveDirSync(unittest.TestCase):
 
         with mock.patch("events.ensure_dir_synced", spy):
             with self.assertRaises(OSError):
-                self.tick.run_round(self._cfg(), lambda *a, **k: None)
+                self.tick.run_round(self._cfg(), lambda *a, **k: None, lock_token=self._lock_token)
 
         self.assertEqual(st["n"], 1,
                          "VALID_FULL 恢复下 pending 路径只该在删除后被 fsync 一次")
@@ -3571,7 +3634,7 @@ class TestH1bBatch2PendingRemoveDirSync(unittest.TestCase):
         spy, st = self._counter(1)
         with mock.patch("commit.commit", commit_then_remove_pending), \
              mock.patch("events.ensure_dir_synced", spy):
-            out = self.tick.run_round(self._cfg(), lambda *a, **k: None)
+            out = self.tick.run_round(self._cfg(), lambda *a, **k: None, lock_token=self._lock_token)
 
         self.assertEqual(out.get("recovered"), rid)
         self.assertEqual(st["n"], 0,
@@ -3606,7 +3669,7 @@ class TestH1bBatch2PendingRemoveDirSync(unittest.TestCase):
         spy, st = self._counter(2)
         with mock.patch("events.ensure_dir_synced", spy):
             with self.assertRaises(OSError):
-                self.tick.run_round(self._cfg(), model_fn)
+                self.tick.run_round(self._cfg(), model_fn, lock_token=self._lock_token)
 
         self.assertEqual(len(model_calls), 1, "模型确实被调用过一次")
         self.assertEqual(st["n"], 2,
@@ -3639,7 +3702,7 @@ class TestH1bBatch2PendingRemoveDirSync(unittest.TestCase):
         spy, st = self._counter(3)          # 两次落盘 + 一次删除后
         with mock.patch("events.ensure_dir_synced", spy):
             with self.assertRaises(OSError):
-                self.tick.run_round(self._cfg(), model_fn)
+                self.tick.run_round(self._cfg(), model_fn, lock_token=self._lock_token)
 
         self.assertEqual(len(model_calls), 1)
         self.assertEqual(st["n"], 3)
@@ -3861,7 +3924,14 @@ class TestH1bBatch4RoundsAbsolute(unittest.TestCase):
         self._orig_crash = commit.CRASH_HOOK
         commit.CRASH_HOOK = None
 
+        # 第 0 批锁凭据适配：run_round/commit 需要 acquire_lock 签发的凭据
+        self._lock_token = commit.acquire_lock(
+            os.path.join(self.inner, "tick.lock"))
     def tearDown(self):
+        # 第 0 批锁凭据适配：先释放锁，再清理临时目录
+        if getattr(self, "_lock_token", None) is not None:
+            commit.release_lock(self._lock_token)
+            self._lock_token = None
         commit.CRASH_HOOK = self._orig_crash
         safe = tempfile.mkdtemp(prefix="bplus-b4-safe-")
         os.environ["ICARUS_INNER"] = safe
@@ -3908,7 +3978,7 @@ class TestH1bBatch4RoundsAbsolute(unittest.TestCase):
             return real_atomic(path, obj)
 
         with mock.patch.object(self.tick, "atomic_json", spy_atomic):
-            out = self.tick.run_round(self._cfg(), lambda *a, **k: {"events": []})
+            out = self.tick.run_round(self._cfg(), lambda *a, **k: {"events": []}, lock_token=self._lock_token)
 
         self.assertIn("rejected", out)
         # 轮次开始时 rounds=5 → prepared.state_patch.rounds=6
@@ -3924,7 +3994,7 @@ class TestH1bBatch4RoundsAbsolute(unittest.TestCase):
         cfg = self._cfg()
         mf = lambda *a, **k: {"events": []}
 
-        self.tick.run_round(cfg, mf)
+        self.tick.run_round(cfg, mf, lock_token=self._lock_token)
         self.assertEqual(self._json(self.p["state"])["rounds"], 6)
         # 清掉上一轮的 open 任务，重建一条，保持 select 仍选中
         with open(self.p["events"], "w", encoding="utf-8"):
@@ -3932,7 +4002,7 @@ class TestH1bBatch4RoundsAbsolute(unittest.TestCase):
         events.append(self.p["events"],
                       {"op": "create", "id": "t2", "rid": "seed2",
                        "round_seq": 0, "text": "第二个待办"})
-        self.tick.run_round(cfg, mf)
+        self.tick.run_round(cfg, mf, lock_token=self._lock_token)
         self.assertEqual(self._json(self.p["state"])["rounds"], 7,
                          "第二次拒绝应在 6 基础上 +1，不是跳到别的值")
 
@@ -3949,10 +4019,10 @@ class TestH1bBatch4RoundsAbsolute(unittest.TestCase):
             json.dump({"round_seq": 2, "rounds": 41,
                        "consecutive_rejects": 0}, f)
 
-        commit.commit(self.p, prepared)
+        commit.commit(self.p, prepared, lock_token=self._lock_token)
         self.assertEqual(self._json(self.p["state"])["rounds"], 42)
         # 同一份 prepared 再跑一次：绝对值语义下仍应为 42，不得累加成 43
-        commit.commit(self.p, prepared)
+        commit.commit(self.p, prepared, lock_token=self._lock_token)
         self.assertEqual(self._json(self.p["state"])["rounds"], 42,
                          "同一 prepared 重放不得让 rounds 累加")
 
@@ -4224,7 +4294,14 @@ class TestH1bBatch7PreparedContract(unittest.TestCase):
         self._orig_crash = commit.CRASH_HOOK
         commit.CRASH_HOOK = None
 
+        # 第 0 批锁凭据适配：run_round/commit 需要 acquire_lock 签发的凭据
+        self._lock_token = commit.acquire_lock(
+            os.path.join(self.inner, "tick.lock"))
     def tearDown(self):
+        # 第 0 批锁凭据适配：先释放锁，再清理临时目录
+        if getattr(self, "_lock_token", None) is not None:
+            commit.release_lock(self._lock_token)
+            self._lock_token = None
         commit.CRASH_HOOK = self._orig_crash
         safe = tempfile.mkdtemp(prefix="bplus-b7-safe-")
         os.environ["ICARUS_INNER"] = safe
@@ -4427,12 +4504,12 @@ class TestH1bBatch7PreparedContract(unittest.TestCase):
     def _base_six(self):
         """先用合法 prepared 跑一次，造出六产物作为基线。"""
         self._seed_state(round_seq=0, rounds=0)
-        commit.commit(self.p, self._full_prepared(round_seq=1))
+        commit.commit(self.p, self._full_prepared(round_seq=1), lock_token=self._lock_token)
 
     def test_b1_patch_omitted_commits_without_touching_state(self):
         """patch 缺失：提交成功，但 state 不被 patch 改写。"""
         self._seed_state(round_seq=0, rounds=7)
-        commit.commit(self.p, self._full_prepared(round_seq=1, patch="omit"))
+        commit.commit(self.p, self._full_prepared(round_seq=1, patch="omit"), lock_token=self._lock_token)
         st = self._json(self.p["state"])
         self.assertEqual(st["rounds"], 7, "缺 patch 时 rounds 不得被改")
         self.assertEqual(st["round_seq"], 0, "缺 patch 时 round_seq 不得被改")
@@ -4440,7 +4517,7 @@ class TestH1bBatch7PreparedContract(unittest.TestCase):
     def test_b2_empty_patch_commits_without_touching_state(self):
         """空 dict patch：同上。"""
         self._seed_state(round_seq=0, rounds=7)
-        commit.commit(self.p, self._full_prepared(round_seq=1, patch={}))
+        commit.commit(self.p, self._full_prepared(round_seq=1, patch={}), lock_token=self._lock_token)
         st = self._json(self.p["state"])
         self.assertEqual(st["rounds"], 7)
         self.assertEqual(st["round_seq"], 0)
@@ -4465,7 +4542,7 @@ class TestH1bBatch7PreparedContract(unittest.TestCase):
             pr = self._full_prepared(round_seq=1)
             pr["state_patch"] = bad
             with self.assertRaises(ValueError, msg="patch=%r 必须被拒" % (bad,)):
-                commit.commit(self.p, pr)
+                commit.commit(self.p, pr, lock_token=self._lock_token)
             self.assertEqual(self._snapshot_six(), before,
                              "patch=%r 被拒后六产物必须字节不变" % (bad,))
 
@@ -4476,7 +4553,7 @@ class TestH1bBatch7PreparedContract(unittest.TestCase):
         pr = self._full_prepared(round_seq=1,
                                  patch={"round_seq": 2, "rounds": 1})
         with self.assertRaises(ValueError):
-            commit.commit(self.p, pr)
+            commit.commit(self.p, pr, lock_token=self._lock_token)
         self.assertEqual(self._snapshot_six(), before)
 
     def test_b5_entry_rejects_bad_top_round_seq(self):
@@ -4487,7 +4564,7 @@ class TestH1bBatch7PreparedContract(unittest.TestCase):
             pr = self._full_prepared(round_seq=1, patch={})
             pr["round_seq"] = bad
             with self.assertRaises(ValueError, msg="round_seq=%r" % (bad,)):
-                commit.commit(self.p, pr)
+                commit.commit(self.p, pr, lock_token=self._lock_token)
         self.assertEqual(self._snapshot_six(), before)
 
     # ================================================================
@@ -4555,7 +4632,7 @@ class TestH1bBatch7PreparedContract(unittest.TestCase):
             return {"events": [{"op": "defer", "id": "t1",
                                 "round_seq": 999}]}
 
-        out = self.tick.run_round(self._cfg(), model_fn)
+        out = self.tick.run_round(self._cfg(), model_fn, lock_token=self._lock_token)
         self.assertNotIn("stopped", out)
 
         recs, _ = events.read_records(self.p["events"], repair=False)
@@ -4572,7 +4649,7 @@ class TestH1bBatch7PreparedContract(unittest.TestCase):
         def model_fn(*a, **k):
             return {"events": [{"op": "defer", "id": "t1"}]}
 
-        self.tick.run_round(self._cfg(), model_fn)
+        self.tick.run_round(self._cfg(), model_fn, lock_token=self._lock_token)
         recs, _ = events.read_records(self.p["events"], repair=False)
         deferred = [r for r in recs if r.get("op") == "defer"]
         self.assertEqual(len(deferred), 1)
@@ -4609,7 +4686,14 @@ class TestH1bBatch8ExtraRejected(unittest.TestCase):
         self._orig_crash = commit.CRASH_HOOK
         commit.CRASH_HOOK = None
 
+        # 第 0 批锁凭据适配：run_round/commit 需要 acquire_lock 签发的凭据
+        self._lock_token = commit.acquire_lock(
+            os.path.join(self.inner, "tick.lock"))
     def tearDown(self):
+        # 第 0 批锁凭据适配：先释放锁，再清理临时目录
+        if getattr(self, "_lock_token", None) is not None:
+            commit.release_lock(self._lock_token)
+            self._lock_token = None
         commit.CRASH_HOOK = self._orig_crash
         safe = tempfile.mkdtemp(prefix="bplus-b8-safe-")
         os.environ["ICARUS_INNER"] = safe
@@ -4657,7 +4741,7 @@ class TestH1bBatch8ExtraRejected(unittest.TestCase):
 
     def _base(self):
         self._seed_state(round_seq=0, rounds=0)
-        commit.commit(self.p, self._full_prepared(round_seq=1))
+        commit.commit(self.p, self._full_prepared(round_seq=1), lock_token=self._lock_token)
 
     def _no_tmp(self):
         return sorted(x for x in os.listdir(self.inner) if x.endswith(".tmp"))
@@ -4672,7 +4756,7 @@ class TestH1bBatch8ExtraRejected(unittest.TestCase):
         before = self._snapshot()
         with self.assertRaises(TypeError):
             commit.commit(self.p, self._full_prepared(round_seq=2),
-                          extra_state={})
+                          extra_state={}, lock_token=self._lock_token)
         self.assertEqual(self._snapshot(), before,
                          "空 dict 被拒后五个产物必须字节不变")
 
@@ -4682,7 +4766,7 @@ class TestH1bBatch8ExtraRejected(unittest.TestCase):
         before = self._snapshot()
         with self.assertRaises(TypeError):
             commit.commit(self.p, self._full_prepared(round_seq=2),
-                          extra_state={"x": 1})
+                          extra_state={"x": 1}, lock_token=self._lock_token)
         self.assertEqual(self._snapshot(), before)
 
     def test_a3_extra_state_falsy_values_rejected(self):
@@ -4693,7 +4777,7 @@ class TestH1bBatch8ExtraRejected(unittest.TestCase):
             with self.assertRaises(TypeError,
                                    msg="extra_state=%r 必须被拒" % (bad,)):
                 commit.commit(self.p, self._full_prepared(round_seq=2),
-                              extra_state=bad)
+                              extra_state=bad, lock_token=self._lock_token)
             self.assertEqual(self._snapshot(), before,
                              "extra_state=%r 被拒后五个产物必须字节不变" % (bad,))
 
@@ -4701,14 +4785,14 @@ class TestH1bBatch8ExtraRejected(unittest.TestCase):
         """显式传 None：正常跑六步。"""
         self._seed_state(round_seq=0, rounds=0)
         done = commit.commit(self.p, self._full_prepared(round_seq=1),
-                             extra_state=None)
+                             extra_state=None, lock_token=self._lock_token)
         self.assertEqual(done["state"], 1, "第六步应正常返回 1")
         self.assertEqual(self._json(self.p["state"])["round_seq"], 1)
 
     def test_a5_extra_state_omitted_is_accepted(self):
         """不传第三参：正常跑六步。"""
         self._seed_state(round_seq=0, rounds=0)
-        done = commit.commit(self.p, self._full_prepared(round_seq=1))
+        done = commit.commit(self.p, self._full_prepared(round_seq=1), lock_token=self._lock_token)
         self.assertEqual(done["state"], 1)
         self.assertEqual(self._json(self.p["state"])["round_seq"], 1)
 
@@ -4817,14 +4901,24 @@ class TestH1bBatch8ExtraRejected(unittest.TestCase):
         """
 
         def one_run(explicit_none):
+            # 本测试会重建 inner/，旧 token 指向的 tick.lock 已随目录删除，
+            # 必须重新签发（不能复用 setUp 里那一份）。
+            if getattr(self, "_lock_token", None) is not None:
+                try:
+                    commit.release_lock(self._lock_token)
+                except Exception:
+                    pass
+                self._lock_token = None
             shutil.rmtree(self.inner, ignore_errors=True)
             os.makedirs(self.inner)
+            self._lock_token = commit.acquire_lock(
+                os.path.join(self.inner, "tick.lock"))
             self._seed_state(round_seq=0, rounds=0)
             pr = self._full_prepared(round_seq=1)
             if explicit_none:
-                done = commit.commit(self.p, pr, extra_state=None)
+                done = commit.commit(self.p, pr, extra_state=None, lock_token=self._lock_token)
             else:
-                done = commit.commit(self.p, pr)
+                done = commit.commit(self.p, pr, lock_token=self._lock_token)
             md5s = {n: _md5(self.p[n])
                     for n in ("probe", "self", "log", "state")}
             recs, _ = events.read_records(self.p["events"], repair=False)
@@ -5091,7 +5185,14 @@ class TestH1bP1StateStrict(unittest.TestCase):
         }
         self.pending = os.path.join(self.inner, "pending.json")
 
+        # 第 0 批锁凭据适配：run_round/commit 需要 acquire_lock 签发的凭据
+        self._lock_token = commit.acquire_lock(
+            os.path.join(self.inner, "tick.lock"))
     def tearDown(self):
+        # 第 0 批锁凭据适配：先释放锁，再清理临时目录
+        if getattr(self, "_lock_token", None) is not None:
+            commit.release_lock(self._lock_token)
+            self._lock_token = None
         shutil.rmtree(self.d, ignore_errors=True)
 
     # ---------- 辅助 ----------
@@ -5218,7 +5319,7 @@ class TestH1bP1StateStrict(unittest.TestCase):
         self._write(self.p["state"], "{broken")
         before = self._snapshot()
         with self.assertRaises(commit.StateUnsafe) as ctx:
-            commit.commit(self.p, self._full_prepared(1))
+            commit.commit(self.p, self._full_prepared(1), lock_token=self._lock_token)
         self.assertIn("STATE_PARSE_ERROR", str(ctx.exception))
         self.assertEqual(self._snapshot(), before,
                          "失败路径不得产生 events/probe/self/log 副作用")
@@ -5228,7 +5329,7 @@ class TestH1bP1StateStrict(unittest.TestCase):
         self._write(self.p["state"], "[1,2]")
         before = self._snapshot()
         with self.assertRaises(commit.StateUnsafe) as ctx:
-            commit.commit(self.p, self._full_prepared(1))
+            commit.commit(self.p, self._full_prepared(1), lock_token=self._lock_token)
         self.assertIn("STATE_NOT_DICT", str(ctx.exception))
         self.assertEqual(self._snapshot(), before)
 
@@ -5267,7 +5368,7 @@ class TestH1bP1StateStrict(unittest.TestCase):
         if pending_payload is not None:
             self._write(self.pending, json.dumps(pending_payload))
         cfg = {"pause_after_consecutive_rejects": 3}
-        return tick.run_round(cfg, lambda ctx, c, e: {})
+        return tick.run_round(cfg, lambda ctx, c, e: {}, lock_token=self._lock_token)
 
     def test_d1_valid_min_with_broken_state_stops_and_keeps_pending(self):
         """VALID_MIN + state 损坏：停止，不删 pending，不改 state。"""
@@ -5318,7 +5419,7 @@ class TestH1bP1StateStrict(unittest.TestCase):
         self._write(self.p["state"], "{broken")
         before = self._snapshot()
         cfg = {"pause_after_consecutive_rejects": 3}
-        r = tick.run_round(cfg, lambda ctx, c, e: {})
+        r = tick.run_round(cfg, lambda ctx, c, e: {}, lock_token=self._lock_token)
         self.assertEqual(r.get("stopped"), "state")
         self.assertEqual(self._snapshot(), before,
                          "新一轮入口失败不得产生任何产物")
@@ -5330,7 +5431,7 @@ class TestH1bP1StateStrict(unittest.TestCase):
         self._seed_events(7)
         before = self._snapshot()
         cfg = {"pause_after_consecutive_rejects": 3}
-        r = tick.run_round(cfg, lambda ctx, c, e: {})
+        r = tick.run_round(cfg, lambda ctx, c, e: {}, lock_token=self._lock_token)
         self.assertEqual(r.get("stopped"), "state")
         self.assertEqual(r.get("reason"), commit.STATE_HISTORY_EXISTS)
         self.assertEqual(self._snapshot(), before,
@@ -5373,7 +5474,14 @@ class TestH1bP1R2StateFields(unittest.TestCase):
         }
         self.pending = os.path.join(self.inner, "pending.json")
 
+        # 第 0 批锁凭据适配：run_round/commit 需要 acquire_lock 签发的凭据
+        self._lock_token = commit.acquire_lock(
+            os.path.join(self.inner, "tick.lock"))
     def tearDown(self):
+        # 第 0 批锁凭据适配：先释放锁，再清理临时目录
+        if getattr(self, "_lock_token", None) is not None:
+            commit.release_lock(self._lock_token)
+            self._lock_token = None
         shutil.rmtree(self.d, ignore_errors=True)
 
     def _write_state(self, obj):
@@ -5483,7 +5591,7 @@ class TestH1bP1R2StateFields(unittest.TestCase):
         self._write_state({"rounds": True})
         snap_before = self._snapshot()
         with self.assertRaises(commit.StateUnsafe) as ctx:
-            commit.commit(self.p, self._prepared())
+            commit.commit(self.p, self._prepared(), lock_token=self._lock_token)
         self.assertIn("STATE_FIELD_INVALID", str(ctx.exception))
         self.assertEqual(self._snapshot(), snap_before)
 
@@ -5524,7 +5632,7 @@ class TestH1bP1R2StateFields(unittest.TestCase):
             return {"events": []}
 
         before = self._snapshot()
-        r = tick.run_round(cfg, model_fn)
+        r = tick.run_round(cfg, model_fn, lock_token=self._lock_token)
         self.assertEqual(r.get("stopped"), "state")
         self.assertEqual(r.get("reason"), commit.STATE_FIELD_INVALID)
         self.assertEqual(calls, [], "非法 state 不得调用模型")
@@ -5542,7 +5650,7 @@ class TestH1bP1R2StateFields(unittest.TestCase):
                        "done": []}, f)
         before = self._snapshot()
         cfg = {"pause_after_consecutive_rejects": 3}
-        r = tick.run_round(cfg, lambda ctx, c, e: {})
+        r = tick.run_round(cfg, lambda ctx, c, e: {}, lock_token=self._lock_token)
         self.assertEqual(r.get("stopped"), "state")
         self.assertEqual(r.get("reason"), commit.STATE_FIELD_INVALID)
         self.assertEqual(self._snapshot(), before,
@@ -5558,7 +5666,7 @@ class TestH1bP1R2StateFields(unittest.TestCase):
                        "prepared": {"rid": "r1", "round_seq": 1, "events": []},
                        "done": []}, f)
         cfg = {"pause_after_consecutive_rejects": 3}
-        r = tick.run_round(cfg, lambda ctx, c, e: {})
+        r = tick.run_round(cfg, lambda ctx, c, e: {}, lock_token=self._lock_token)
         self.assertNotIn("stopped", r)
         self.assertEqual(r.get("aborted_before_model"), "r1")
         self.assertFalse(os.path.exists(self.pending))
@@ -5576,7 +5684,7 @@ class TestH1bP1R2StateFields(unittest.TestCase):
         with open(self.pending, "w", encoding="utf-8") as f:
             json.dump({"rid": "r1", "round_seq": 1, "prepared": pr, "done": []}, f)
         cfg = {"pause_after_consecutive_rejects": 3}
-        r = tick.run_round(cfg, lambda ctx, c, e: {})
+        r = tick.run_round(cfg, lambda ctx, c, e: {}, lock_token=self._lock_token)
         self.assertNotIn("stopped", r)
         self.assertIn("recovered", r)
         with open(self.p["state"], encoding="utf-8") as f:
