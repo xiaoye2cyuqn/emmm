@@ -1,0 +1,566 @@
+--- .bak/1210-1554-autonomous/executor.py	2026-12-10 15:54:46.899313845 +0800
++++ tools/iss2b-executor/executor.py	2026-12-10 15:58:20.915313858 +0800
+@@ -38,7 +38,11 @@
+ 
+ import argparse
+ import hashlib
++import json
+ import os
++import re
++import shutil
++import subprocess
+ import sys
+ from datetime import datetime
+ 
+@@ -659,6 +663,9 @@
+     ap.add_argument("--list-batches", action="store_true", help="打印批定义")
+     ap.add_argument("--rollback-plan", action="store_true", help="打印无 git 回滚方案")
+     ap.add_argument("--execute", action="store_true", help="（本阶段禁用）")
++    ap.add_argument("--pipeline", action="store_true", help="流水线演练（不写生产文件）")
++    ap.add_argument("--run-id", default=None, help="流水线 run_id")
++    ap.add_argument("--scope", default="", help="批次列表，逗号分隔，如 B1,B2")
+     args = ap.parse_args()
+ 
+     if args.execute:
+@@ -672,6 +679,16 @@
+         print("       执行器可能被放在了错误层级（如扁平副本），请勿继续。")
+         return 3
+ 
++    if args.pipeline:
++        if not args.run_id:
++            print("[拒绝] --pipeline 需要 --run-id")
++            return 2
++        scope = [s.strip() for s in args.scope.split(",") if s.strip()]
++        if not scope:
++            print("[拒绝] --pipeline 需要 --scope")
++            return 2
++        return run_pipeline(args.run_id, scope, do_apply=False)
++
+     if args.rollback_plan:
+         print(ROLLBACK_PLAN)
+         return 0
+@@ -688,5 +705,524 @@
+     return run_dry_run()
+ 
+ 
++# ===========================================================================
++# 8 · 结构化 PATCHES（事后重建数据 + 加载器）
++# ===========================================================================
++# 数据来源：tools/iss2b-executor/patches.json
++# 性质：POST_HOC_RECONSTRUCTION —— 由 .bak/1210-0222-P1 与当前源码
++#       difflib.SequenceMatcher opcodes 反推，重放已验证 5/5 文件 100% 一致。
++#       它不是原始实施记录，报告里必须如实标注为「事后重建」。
++
++PATCHES_PATH = os.path.join(os.path.dirname(_SELF), "patches.json")
++
++
++def load_patches():
++    if not os.path.exists(PATCHES_PATH):
++        return None, "patches.json 不存在：%s" % PATCHES_PATH
++    try:
++        data = json.load(open(PATCHES_PATH, encoding="utf-8"))
++    except Exception as e:
++        return None, "patches.json 解析失败：%s" % e
++    if not isinstance(data, dict) or "patches" not in data:
++        return None, "patches.json 结构不符（缺 patches 键）"
++    return data, None
++
++
++def check_patches_integrity(data):
++    """静态校验：字段齐全、op 合法、base 区间有序、anchor 与 base 一致。"""
++    ok = True
++    seen = set()
++    for p in data["patches"]:
++        for k in ("pid", "logical", "file", "op", "anchor_mode",
++                  "base_start", "base_end", "base_text", "new_text"):
++            if k not in p:
++                print("  [BAD] %s 缺字段 %s" % (p.get("pid", "?"), k))
++                ok = False
++        if p["op"] not in ("insert", "replace", "delete"):
++            print("  [BAD] %s 非法 op=%r" % (p["pid"], p["op"]))
++            ok = False
++        if p["pid"] in seen:
++            print("  [BAD] pid 重复：%s" % p["pid"])
++            ok = False
++        seen.add(p["pid"])
++        if p["base_end"] < p["base_start"]:
++            print("  [BAD] %s base 区间倒置 %d>%d"
++                  % (p["pid"], p["base_start"], p["base_end"]))
++            ok = False
++    if ok:
++        print("  [OK ] %d 个 patch 结构合法" % len(data["patches"]))
++    return ok
++
++
++# ===========================================================================
++# 9 · 应用引擎（从基线重放到目标）
++# ===========================================================================
++
++BASELINE_DIR = os.path.join(ROOT, ".bak", "1210-0222-P1")
++
++
++def _read_lines(path):
++    with open(path, "r", encoding="utf-8") as f:
++        return f.readlines()
++
++
++def apply_patches_to_buffer(lines, patches):
++    """把一组 patch 应用到行列表，返回 (新行列表, 日志)。
++
++    逆序应用（base_start 大的先做），避免偏移影响。
++    """
++    log = []
++    out = list(lines)
++    for p in sorted(patches, key=lambda x: x["base_start"], reverse=True):
++        i1, i2 = p["base_start"], p["base_end"]
++        # 上下文校验：被替换的基线内容必须与记录一致
++        actual = "".join(out[i1:i2])
++        if actual != p["base_text"]:
++            return None, log + [("MISMATCH", p["pid"],
++                                 "基线内容不符：期望 %r 实际 %r"
++                                 % (p["base_text"][:40], actual[:40]))]
++        out[i1:i2] = p["new_text"].splitlines(keepends=True)
++        log.append(("OK", p["pid"], "%s@%d:%d" % (p["op"], i1, i2)))
++    return out, log
++
++
++def atomic_write_text(path, text):
++    """原子写：tmp → fsync → os.replace。失败不动原文件。"""
++    tmp = path + ".iss2b.tmp"
++    try:
++        with open(tmp, "w", encoding="utf-8") as f:
++            f.write(text)
++            f.flush()
++            os.fsync(f.fileno())
++        os.replace(tmp, path)
++    except Exception:
++        if os.path.exists(tmp):
++            try:
++                os.remove(tmp)
++            except Exception:
++                pass
++        raise
++
++
++# ===========================================================================
++# 10 · MANIFEST 与快照
++# ===========================================================================
++
++def sha256_of(path):
++    h = hashlib.sha256()
++    with open(path, "rb") as f:
++        for c in iter(lambda: f.read(65536), b""):
++            h.update(c)
++    return h.hexdigest()
++
++
++def make_manifest(run_dir, scope, files):
++    """为 scope 生成 MANIFEST 并备份 existing 文件。"""
++    d = os.path.join(run_dir, "MANIFEST-%s" % scope)
++    os.makedirs(d, exist_ok=True)
++    man = {}
++    for f in files:
++        src = os.path.join(ROOT, f)
++        if os.path.exists(src):
++            man[f] = {"kind": "existing",
++                      "sha256_before": sha256_of(src),
++                      "md5_before": md5_of(src)}
++            shutil.copy2(src, os.path.join(d, f.replace("/", "__")))
++        else:
++            man[f] = {"kind": "new", "sha256_before": None, "md5_before": None}
++    p = os.path.join(d, "MANIFEST.json")
++    with open(p, "w", encoding="utf-8") as fp:
++        json.dump(man, fp, ensure_ascii=False, indent=2)
++    return d, man
++
++
++def rollback_scope(run_dir, scope, man):
++    """按 kind 回滚：existing 恢复副本，new 删除。返回 (ok, 明细)。"""
++    order = ["events.py", "commit.py", "validate.py", "tick.py",
++             "tests/test_bplus.py", "tests/test_iss2b.py"]
++    d = os.path.join(run_dir, "MANIFEST-%s" % scope)
++    detail = []
++    ok = True
++    for f in order:
++        if f not in man:
++            continue
++        m = man[f]
++        dst = os.path.join(ROOT, f)
++        if m["kind"] == "existing":
++            src = os.path.join(d, f.replace("/", "__"))
++            shutil.copy2(src, dst)
++            now = sha256_of(dst)
++            good = (now == m["sha256_before"])
++            detail.append((f, "restored", m["sha256_before"], now, good))
++            ok &= good
++        else:
++            if os.path.exists(dst):
++                os.remove(dst)
++            gone = not os.path.exists(dst)
++            detail.append((f, "removed", None, None, gone))
++            ok &= gone
++    # 缓存清理：只删 test_iss2b*.pyc
++    pyc = os.path.join(ROOT, "tests", "__pycache__")
++    if os.path.isdir(pyc):
++        for n in os.listdir(pyc):
++            if n.startswith("test_iss2b") and n.endswith(".pyc"):
++                try:
++                    os.remove(os.path.join(pyc, n))
++                except Exception:
++                    pass
++    return ok, detail
++
++
++# ===========================================================================
++# 11 · 测试执行与解析（三态，不伪装通过）
++# ===========================================================================
++
++TEST_TIMEOUT = 900
++
++
++def parse_test_output(text, rc):
++    ran = re.search(r"^Ran (\d+) tests? in", text, re.M)
++    ok = re.search(r"^OK(?: \(.*\))?$", text, re.M)
++    failed = re.search(r"^FAILED \((.*)\)$", text, re.M)
++    n = int(ran.group(1)) if ran else None
++    if ok and n is not None and rc == 0:
++        verdict = "PASS"
++    elif failed or rc != 0:
++        verdict = "FAIL"
++    else:
++        verdict = "UNKNOWN"      # 解析不到 Ran、没有 OK、rc 又是 0 → 不可信
++    return {"ran": n, "ok": bool(ok),
++            "failed": failed.group(1) if failed else None,
++            "rc": rc, "verdict": verdict}
++
++
++def run_one_regression(kind, target, cmd):
++    if kind == "verify_api":
++        return {"kind": kind, "target": target, "verdict": "SKIP_API",
++                "ran": None, "rc": None, "output": ""}
++    if "--write-config" in cmd:
++        return {"kind": kind, "target": target, "verdict": "FAIL",
++                "ran": None, "rc": None,
++                "output": "运行时二次拦截：命令含 --write-config"}
++    argv = ([sys.executable, "-m", "unittest", target, "-v"]
++            if kind == "unittest" else cmd.split())
++    try:
++        r = subprocess.run(argv, capture_output=True, text=True,
++                           timeout=TEST_TIMEOUT, cwd=ROOT)
++        out = r.stdout + r.stderr
++        parsed = parse_test_output(out, r.returncode)
++    except subprocess.TimeoutExpired:
++        out = ""
++        parsed = {"ran": None, "ok": False, "failed": None,
++                  "rc": None, "verdict": "FAIL", "detail": "超时 %ds" % TEST_TIMEOUT}
++    parsed.update({"kind": kind, "target": target, "output": out})
++    return parsed
++
++
++# ===========================================================================
++# 12 · 日志、状态、现场
++# ===========================================================================
++
++class Journal:
++    def __init__(self, run_dir):
++        self.dir = run_dir
++        os.makedirs(self.dir, exist_ok=True)
++        self.path = os.path.join(self.dir, "RUN-STATE.json")
++        self.state = {"run_id": os.path.basename(run_dir),
++                      "started_at": datetime.now().isoformat(),
++                      "batches": {}, "patches": {},
++                      "retry_attempts": {}, "total_retry": 0}
++
++    def flush(self):
++        with open(self.path, "w", encoding="utf-8") as f:
++            json.dump(self.state, f, ensure_ascii=False, indent=2)
++
++    def record_patch(self, pid, f, sha_after):
++        self.state["patches"][pid] = {"file": f, "sha256_after": sha_after}
++        self.flush()
++
++    def record_retry(self, pid):
++        self.state["retry_attempts"][pid] = self.state["retry_attempts"].get(pid, 0) + 1
++        self.state["total_retry"] += 1
++        self.flush()
++
++    def write_test_log(self, batch_id, target, result):
++        p = os.path.join(self.dir, "TEST-%s-%s.log"
++                         % (batch_id, target.replace(".", "_")))
++        with open(p, "w", encoding="utf-8") as f:
++            f.write(result.get("output", ""))
++            f.write("\n\n--- parsed ---\n")
++            f.write(json.dumps({k: v for k, v in result.items() if k != "output"},
++                               ensure_ascii=False, indent=2))
++        return p
++
++    def mark(self, batch_id, status, **kw):
++        self.state["batches"].setdefault(batch_id, {}).update(
++            dict(status=status, **kw))
++        self.flush()
++
++
++RETRY_POLICY = {
++    "max_retry_per_patch": 1,     # 原样重试，不是修复
++    "max_retry_per_batch": 3,
++    "max_retry_total": 6,
++    "note": "原样重试不计为修复；真正修复需人工改 patch 并复审，执行器不自动做",
++}
++
++
++def pause_scene(run_dir, batch_id, reason, patches_def, test_results):
++    """失败暂停：保留七样现场。"""
++    ts = datetime.now().strftime("%m%d-%H%M%S")
++    d = os.path.join(run_dir, "FAIL-%s-%s" % (batch_id, ts))
++    os.makedirs(d, exist_ok=True)
++    for f in sorted(WRITABLE_FILES):
++        src = os.path.join(ROOT, f)
++        if os.path.exists(src):
++            shutil.copy2(src, os.path.join(d, f.replace("/", "__")))
++    with open(os.path.join(d, "FAILED-PATCHES.json"), "w", encoding="utf-8") as fp:
++        json.dump(patches_def, fp, ensure_ascii=False, indent=2)
++    with open(os.path.join(d, "TEST-RESULTS.json"), "w", encoding="utf-8") as fp:
++        json.dump([{k: v for k, v in r.items() if k != "output"}
++                   for r in test_results], fp, ensure_ascii=False, indent=2)
++    with open(os.path.join(d, "README.txt"), "w", encoding="utf-8") as fp:
++        fp.write("ISS-2b 执行暂停现场\n批次：%s\n原因：%s\n时间：%s\n"
++                 % (batch_id, reason, datetime.now().isoformat()))
++    return d
++
++
++# ===========================================================================
++# 13 · 报告
++# ===========================================================================
++
++def write_report(run_dir, journal, meta):
++    p = os.path.join(run_dir, "REPORT.md")
++    L = ["# ISS-2b 执行报告", "",
++         "run_id: %s" % journal.state["run_id"],
++         "开始时间: %s" % journal.state["started_at"],
++         "patch 数据性质: **%s**" % meta.get("kind", "?"),
++         "说明: %s" % meta.get("warning", ""), "",
++         "## 批次状态", "",
++         "| 批次 | 状态 | 应用 patch | 暂停于 | 原因 |",
++         "|---|---|---|---|---|"]
++    for bid, b in sorted(journal.state["batches"].items()):
++        L.append("| %s | %s | %s | %s | %s |"
++                 % (bid, b.get("status", "-"),
++                    ", ".join(b.get("patches_applied", [])) or "-",
++                    b.get("paused_at", "-"), b.get("reason", "-")))
++    L += ["", "## 测试结果", "",
++          "| 批次 | 目标 | Ran | 结论 |", "|---|---|---|---|"]
++    for bid, b in sorted(journal.state["batches"].items()):
++        for t in b.get("tests", []):
++            L.append("| %s | %s | %s | %s |"
++                     % (bid, t.get("target"), t.get("ran"), t.get("verdict")))
++    L += ["", "## patch 应用记录", "", "| pid | 逻辑项 | 文件 | sha256_after |",
++          "|---|---|---|---|"]
++    for pid, v in sorted(journal.state["patches"].items()):
++        L.append("| %s | %s | %s | `%s` |"
++                 % (pid, v.get("logical", "-"), v["file"],
++                    v["sha256_after"][:16] + "..."))
++    L += ["", "## 原样重试计数（不视为修复）", "",
++          "总重试: %d / %d" % (journal.state["total_retry"],
++                              RETRY_POLICY["max_retry_total"]), ""]
++    with open(p, "w", encoding="utf-8") as f:
++        f.write("\n".join(L) + "\n")
++    return p
++
++
++# ===========================================================================
++# 14 · 三道授权闸（命令行参数不是凭据）
++# ===========================================================================
++
++AUTH_FILE = os.path.join(ROOT, ".bak", "ISS2b-AUTHORIZE.json")
++
++
++def gate1_authorize_file(run_id, scope):
++    """闸一：人工创建的授权文件。脚本可伪造，但会留下时间戳痕迹。"""
++    if not os.path.exists(AUTH_FILE):
++        print("[闸一失败] 未找到授权文件：%s" % AUTH_FILE)
++        print("           需人工在终端里创建（执行器不会自动生成）。")
++        return False
++    try:
++        a = json.load(open(AUTH_FILE, encoding="utf-8"))
++    except Exception as e:
++        print("[闸一失败] 授权文件解析失败：%s" % e)
++        return False
++    if a.get("run_id") != run_id:
++        print("[闸一失败] run_id 不符：文件=%r 本次=%r" % (a.get("run_id"), run_id))
++        return False
++    granted = set(a.get("scope") or [])
++    if not set(scope).issubset(granted):
++        print("[闸一失败] 本次批次 %s 超出授权范围 %s"
++              % (sorted(scope), sorted(granted)))
++        return False
++    ack = (a.get("acknowledge") or "").strip()
++    if len(ack) < 20:
++        print("[闸一失败] acknowledge 太短（需 ≥20 字）：%r" % ack)
++        return False
++    print("[闸一 OK] 授权文件存在，run_id/scope/acknowledge 均合规")
++    return True
++
++
++def gate2_interactive(run_id, scope):
++    """闸二：交互式确认。唯一真正能区分人与脚本的一环。"""
++    if not sys.stdin.isatty():
++        print("[闸二失败] 无 TTY。非交互环境（脚本/后台/CI）一律拒绝。")
++        return False
++    files = sorted(set(f for b in BATCHES if b["id"] in scope for f in b["files"]))
++    print("即将执行批次：%s" % ", ".join(scope))
++    print("将修改文件：%s" % ", ".join(files))
++    phrase = "AUTHORIZE-%s-%s" % (run_id, hashlib.md5(run_id.encode()).hexdigest()[:6])
++    print("请手抄下面这行以确认（不要复制粘贴）：")
++    print("  %s" % phrase)
++    try:
++        typed = input("> ")
++    except EOFError:
++        return False
++    if typed.strip() != phrase:
++        print("[闸二失败] 确认短语不匹配")
++        return False
++    print("[闸二 OK] 交互确认通过")
++    return True
++
++
++def gate3_dryrun_first(run_id):
++    """闸三：同一 run_id 必须先通过 dry-run。"""
++    marker = os.path.join(ROOT, ".bak", "DRYRUN-%s.json" % run_id)
++    if not os.path.exists(marker):
++        print("[闸三失败] 未找到 %s 的 dry-run 记录：%s" % (run_id, marker))
++        return False
++    try:
++        rec = json.load(open(marker, encoding="utf-8"))
++    except Exception as e:
++        print("[闸三失败] dry-run 记录解析失败：%s" % e)
++        return False
++    if rec.get("structural") != "STRUCTURAL_PASS":
++        print("[闸三失败] 该 run_id 的 dry-run 未通过：%s" % rec.get("structural"))
++        return False
++    print("[闸三 OK] dry-run 已通过")
++    return True
++
++
++# ===========================================================================
++# 15 · 流水线主流程
++# ===========================================================================
++
++def run_pipeline(run_id, scope, do_apply=False):
++    """全自动流水线。do_apply=False 时只演练（不写生产文件）。"""
++    print("=" * 74)
++    print("ISS-2b 流水线  run_id=%s  scope=%s  apply=%s" % (run_id, scope, do_apply))
++    print("=" * 74)
++
++    data, err = load_patches()
++    if err:
++        print("[中止] %s" % err)
++        return 4
++    meta = data["meta"]
++    print("\npatch 数据性质：%s" % meta["kind"])
++    print("警告：%s" % meta["warning"])
++
++    print("\n── patch 完整性 ──")
++    if not check_patches_integrity(data):
++        return 4
++
++    if not gate1_authorize_file(run_id, scope):
++        return 5
++    if not gate3_dryrun_first(run_id):
++        return 5
++
++    run_dir = os.path.join(ROOT, ".bak", "%s-ISS2b" % run_id)
++    journal = Journal(run_dir)
++
++    if do_apply and not gate2_interactive(run_id, scope):
++        return 5
++
++    by_file = {}
++    for p in data["patches"]:
++        by_file.setdefault(p["file"], []).append(p)
++
++    for batch in BATCHES:
++        bid = batch["id"]
++        if bid not in scope:
++            continue
++        print("\n" + "─" * 60)
++        print("[%s] %s" % (bid, batch["name"]))
++
++        files = [f for f in batch["files"] if f in by_file]
++        if not files:
++            print("  该批无 patch 数据，跳过")
++            journal.mark(bid, "SKIPPED")
++            continue
++
++        md, man = make_manifest(run_dir, bid, batch["files"])
++        print("  MANIFEST: %s" % os.path.basename(md))
++
++        applied = []
++        failed = None
++        for f in files:
++            base_path = os.path.join(BASELINE_DIR, f)
++            tgt_path = os.path.join(ROOT, f)
++            if not os.path.exists(base_path):
++                failed = "%s 基线不存在" % f
++                break
++            base = _read_lines(base_path)
++            new, log = apply_patches_to_buffer(base, by_file[f])
++            if new is None:
++                failed = "%s patch 应用失败：%s" % (f, log[-1])
++                break
++            for st, pid, msg in log:
++                print("    [%s] %s %s" % (st, pid, msg))
++            if do_apply:
++                atomic_write_text(tgt_path, "".join(new))
++                sha = sha256_of(tgt_path)
++                for p in by_file[f]:
++                    journal.record_patch(p["pid"], f, sha)
++            applied.append(f)
++
++        if failed:
++            print("  [FAILED] %s" % failed)
++            scene = pause_scene(run_dir, bid, failed, by_file, [])
++            journal.mark(bid, "PAUSED", reason=failed, scene=scene)
++            if do_apply:
++                ok, det = rollback_scope(run_dir, bid, man)
++                print("  回滚: %s" % ("OK" if ok else "FAILED"))
++                for d in det:
++                    print("    %s %s %s" % (d[0], d[1], "ok" if d[4] else "BAD"))
++            else:
++                print("  回滚: 演练模式跳过（未写生产文件）")
++            return 6
++
++        results = []
++        for kind, target, cmd, note in batch["regression"]:
++            r = run_one_regression(kind, target, cmd)
++            journal.write_test_log(bid, target, r)
++            results.append(r)
++            print("  [%s] %-28s Ran=%s verdict=%s"
++                  % (r["kind"], target, r.get("ran"), r["verdict"]))
++
++        bad = [r for r in results if r["verdict"] in ("FAIL", "UNKNOWN")]
++        if bad:
++            reason = "%d 项测试非 PASS" % len(bad)
++            print("  [FAILED] %s" % reason)
++            scene = pause_scene(run_dir, bid, reason, by_file, results)
++            journal.mark(bid, "PAUSED", reason=reason, scene=scene,
++                         tests=[{k: v for k, v in r.items() if k != "output"}
++                                for r in results])
++            if do_apply:
++                ok, det = rollback_scope(run_dir, bid, man)
++                print("  回滚: %s" % ("OK" if ok else "FAILED"))
++            else:
++                print("  回滚: 演练模式跳过（未写生产文件）")
++            return 6
++
++        journal.mark(bid, "DONE", patches_applied=applied,
++                     tests=[{k: v for k, v in r.items() if k != "output"}
++                            for r in results])
++        print("  [DONE] %s" % bid)
++
++    rep = write_report(run_dir, journal, meta)
++    print("\n报告：%s" % rep)
++    return 0
++
++
+ if __name__ == "__main__":
+     sys.exit(main())
